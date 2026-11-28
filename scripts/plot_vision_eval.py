@@ -749,16 +749,18 @@ def write_report(path, configs, combined, images, subtitle, drilldown=None):
         "visible": max(configs, key=lambda cfg: mean_of(cfg, "visible")),
         "distance": min(
             [cfg for cfg in configs if cfg["distance_error"]["mean"] is not None],
-            key=lambda cfg: cfg["distance_error"]["mean"]),
+            key=lambda cfg: cfg["distance_error"]["mean"], default=None),
         "bearing": min(
             [cfg for cfg in configs if cfg["bearing_error"]["mean"] is not None],
-            key=lambda cfg: cfg["bearing_error"]["mean"]),
+            key=lambda cfg: cfg["bearing_error"]["mean"], default=None),
         "distance_rmse": min(
-            [cfg for cfg in configs if mean_of(cfg, "distance_rmse") > 0],
-            key=lambda cfg: mean_of(cfg, "distance_rmse")),
+            [cfg for cfg in configs
+             if cfg["distance_rmse"]["mean"] is not None],
+            key=lambda cfg: cfg["distance_rmse"]["mean"], default=None),
         "bearing_rmse": min(
-            [cfg for cfg in configs if mean_of(cfg, "bearing_rmse") > 0],
-            key=lambda cfg: mean_of(cfg, "bearing_rmse")),
+            [cfg for cfg in configs
+             if cfg["bearing_rmse"]["mean"] is not None],
+            key=lambda cfg: cfg["bearing_rmse"]["mean"], default=None),
         "latency": min(configs, key=lambda cfg: mean_of(cfg, "latency")),
     }
     lines = [
@@ -783,21 +785,25 @@ def write_report(path, configs, combined, images, subtitle, drilldown=None):
         lines.append("- Best resource efficiency: **%s** (%.3f)" % (
             best["resource"]["short"],
             mean_of(best["resource"], "resource_efficiency")))
-    lines.extend([
-        "- Best target-visibility accuracy: **%s** (%.1f%%)" % (
-            best["visible"]["short"], 100 * mean_of(best["visible"], "visible")),
-        "- Lowest distance MAE: **%s** (%.3f m)" % (
+    lines.append("- Best target-visibility accuracy: **%s** (%.1f%%)" % (
+        best["visible"]["short"], 100 * mean_of(best["visible"], "visible")))
+    if best["distance"]:
+        lines.append("- Lowest distance MAE: **%s** (%.3f m)" % (
             best["distance"]["short"],
-            best["distance"]["distance_error"]["mean"]),
-        "- Lowest distance RMSE: **%s** (%.3f m)" % (
+            best["distance"]["distance_error"]["mean"]))
+    if best["distance_rmse"]:
+        lines.append("- Lowest distance RMSE: **%s** (%.3f m)" % (
             best["distance_rmse"]["short"],
-            mean_of(best["distance_rmse"], "distance_rmse")),
-        "- Lowest bearing MAE: **%s** (%.2f°)" % (
+            mean_of(best["distance_rmse"], "distance_rmse")))
+    if best["bearing"]:
+        lines.append("- Lowest bearing MAE: **%s** (%.2f°)" % (
             best["bearing"]["short"],
-            best["bearing"]["bearing_error"]["mean"]),
-        "- Lowest bearing RMSE: **%s** (%.2f°)" % (
+            best["bearing"]["bearing_error"]["mean"]))
+    if best["bearing_rmse"]:
+        lines.append("- Lowest bearing RMSE: **%s** (%.2f°)" % (
             best["bearing_rmse"]["short"],
-            mean_of(best["bearing_rmse"], "bearing_rmse")),
+            mean_of(best["bearing_rmse"], "bearing_rmse")))
+    lines.extend([
         "- Fastest mean latency: **%s** (%.3f s)" % (
             best["latency"]["short"], mean_of(best["latency"], "latency")),
         "",
