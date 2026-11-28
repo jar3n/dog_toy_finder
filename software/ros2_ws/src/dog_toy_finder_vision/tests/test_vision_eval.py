@@ -33,6 +33,7 @@ _REAL_CONFIGURE_PIPELINE = vision_eval._configure_pipeline
 _REAL_UNLOAD_PIPELINE = vision_eval._unload_pipeline
 _REAL_BEGIN_RESOURCE_METRICS = vision_eval._begin_resource_metrics
 _REAL_FINISH_RESOURCE_METRICS = vision_eval._finish_resource_metrics
+_REAL_NEW_EVAL_RUN_DIR = vision_config.new_eval_run_dir
 
 REPO_ROOT = os.path.abspath(os.path.join(SRC_ROOT, "..", "..", "..", ".."))
 BLACK_BOTTLE_PILOT_ROOT = os.path.join(
@@ -143,6 +144,13 @@ class OfflineEvalTests(unittest.TestCase):
             side_effect=lambda pipeline, config, result: result)
         finish_metrics_patch.start()
         self.addCleanup(finish_metrics_patch.stop)
+        # Keep evaluator output in the temp dir for most cases; dedicated tests
+        # below exercise the real fresh-directory helper.
+        run_dir_patch = mock.patch.object(
+            vision_config, "new_eval_run_dir",
+            side_effect=lambda *args, **kwargs: self.temp.name)
+        run_dir_patch.start()
+        self.addCleanup(run_dir_patch.stop)
         self.root = os.path.join(self.temp.name, "captures")
         self.capture_dir = os.path.join(self.root, "run1", "cap1")
         os.makedirs(self.capture_dir)
@@ -425,32 +433,97 @@ class OfflineEvalTests(unittest.TestCase):
         self.assertEqual(sorted(summary["shot_order"]), sorted(
             os.path.relpath(path, self.root) for path in shot_dirs))
 
-    def test_main_pilot_mode_keeps_default_outputs_in_pilot_root(self):
+    def test_new_eval_run_dir_creates_fresh_data_directory(self):
+        capture_root = os.path.join(
+            self.temp.name, "data", "vision", "captures", "capture_run1")
+        os.makedirs(capture_root, exist_ok=True)
+        data_root = os.path.dirname(os.path.dirname(capture_root))
+        first = _REAL_NEW_EVAL_RUN_DIR(capture_root, seed=42)
+        second = _REAL_NEW_EVAL_RUN_DIR(capture_root, seed=42)
+        self.assertEqual(os.path.dirname(first), data_root)
+        self.assertEqual(os.path.dirname(second), data_root)
+        self.assertNotEqual(first, second)
+        self.assertTrue(os.path.basename(first).startswith("vision_eval_"))
+        self.assertTrue(os.path.basename(first).endswith("_seed_42"))
+        self.assertTrue(os.path.isdir(first))
+        self.assertTrue(os.path.isdir(second))
+
+    def test_new_eval_run_dir_names_pilot_runs(self):
+        pilot_root = os.path.join(
+            self.temp.name, "data", "vision", "pilot_captures")
+        os.makedirs(pilot_root, exist_ok=True)
+        path = _REAL_NEW_EVAL_RUN_DIR(pilot_root, seed=7, pilot=True)
+        self.assertEqual(os.path.dirname(path), os.path.dirname(pilot_root))
+        self.assertTrue(os.path.basename(path).startswith("pilot_vision_eval_"))
+        self.assertTrue(os.path.basename(path).endswith("_seed_7"))
+
+    def test_main_creates_fresh_output_directory_for_each_invocation(self):
         self._write_synthetic_pair()
         self._write_multi_shot_scene()
-        shutil.rmtree(self.capture_dir)
+        capture_root = os.path.join(
+            self.temp.name, "data", "vision", "captures", "capture_run1")
+        os.makedirs(os.path.dirname(capture_root), exist_ok=True)
+        shutil.copytree(self.root, capture_root)
+        data_root = os.path.dirname(os.path.dirname(capture_root))
         original = vision_eval.evaluate_capture
 
         def evaluate_with_fake_client(path, config, pipeline=None, client=None,
                                       depth_client=None):
             return original(path, config, pipeline, FakeClient())
 
-        with mock.patch.object(vision_config, "default_capture_dir",
-                               return_value=self.root) as default_dir, \
+        with mock.patch.object(vision_config, "new_eval_run_dir",
+                               _REAL_NEW_EVAL_RUN_DIR), \
              mock.patch.object(vision_eval, "evaluate_capture",
                                evaluate_with_fake_client), \
              contextlib.redirect_stdout(io.StringIO()):
+            for seed in ("42", "43"):
+                code = vision_eval.main([
+                    "--config", self.config_path, "--captures-dir", capture_root,
+                    "--pipeline", "triangulation", "--seed", seed])
+                self.assertEqual(code, 0)
+
+        run_dirs = [
+            os.path.join(data_root, name)
+            for name in os.listdir(data_root)
+            if name.startswith("vision_eval_")]
+        self.assertEqual(len(run_dirs), 2)
+        for run_dir in run_dirs:
+            for name in ("vision_eval_trials.csv",
+                         "vision_eval_results.jsonl",
+                         "vision_eval_summary.json"):
+                self.assertTrue(os.path.isfile(os.path.join(run_dir, name)), name)
+                self.assertFalse(
+                    os.path.exists(os.path.join(data_root, name)), name)
+                self.assertFalse(
+                    os.path.exists(os.path.join(capture_root, name)), name)
+            with open(os.path.join(run_dir, "vision_eval_summary.json")) as handle:
+                summary = json.load(handle)
+            self.assertEqual(summary["captures_dir"], capture_root)
+            self.assertTrue(os.path.isdir(
+                os.path.join(run_dir, "vision_eval_overlays")))
+
+    def test_sigint_removes_fresh_output_directory(self):
+        self._write_synthetic_pair()
+        capture_root = os.path.join(
+            self.temp.name, "data", "vision", "captures", "capture_run1")
+        os.makedirs(os.path.dirname(capture_root), exist_ok=True)
+        shutil.copytree(self.root, capture_root)
+        data_root = os.path.dirname(os.path.dirname(capture_root))
+
+        with mock.patch.object(vision_config, "new_eval_run_dir",
+                               _REAL_NEW_EVAL_RUN_DIR), \
+             mock.patch.object(vision_eval, "evaluate_capture",
+                               side_effect=vision_eval._SigintInterrupted()), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             contextlib.redirect_stderr(io.StringIO()) as errors:
             code = vision_eval.main([
-                "--config", self.config_path, "--pilot", "--pipeline",
-                "triangulation", "--seed", "42"])
-        self.assertEqual(code, 0)
-        default_dir.assert_called_once_with(pilot=True)
-        for name in ("vision_eval_trials.csv", "vision_eval_results.jsonl",
-                     "vision_eval_summary.json"):
-            self.assertTrue(os.path.isfile(os.path.join(self.root, name)), name)
-        with open(os.path.join(self.root, "vision_eval_summary.json")) as handle:
-            summary = json.load(handle)
-        self.assertEqual(summary["captures_dir"], self.root)
+                "--config", self.config_path, "--captures-dir", capture_root,
+                "--pipeline", "triangulation", "--seed", "42"])
+        self.assertEqual(code, 130)
+        self.assertIn("SIGINT received", errors.getvalue())
+        self.assertEqual([
+            name for name in os.listdir(data_root)
+            if name.startswith("vision_eval_")], [])
 
     def test_main_records_randomized_scene_and_shot_order(self):
         self._write_synthetic_pair()

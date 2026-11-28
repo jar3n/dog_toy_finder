@@ -34,18 +34,20 @@ Scenes are shuffled first, then the shots within each scene are shuffled. Use
 ``--seed`` to reproduce an order; the generated seed, scene order, and shot
 order are recorded in each summary manifest. Both multi-shot scenes and legacy
 flat captures are discovered. ``--pilot`` selects
-``/workspace/data/vision/pilot_captures`` for both replay input and default
-outputs, keeping trial data out of the normal captures tree; explicit paths win.
+``/workspace/data/vision/pilot_captures`` for replay input. Every invocation
+creates a fresh directory under the shared ``data/vision`` tree and keeps all of
+its generated files there; pilot runs use a ``pilot_vision_eval_*`` directory.
+Explicit output paths still win.
 
-Default full-matrix outputs (next to the captures directory, or inside the
-pilot root with ``--pilot``)::
+Default full-matrix outputs (inside a fresh per-invocation directory)::
 
-    vision_eval_triangulation__yolo_world_*.{csv,jsonl,json}
-    vision_eval_stereo-net__yolo_world__lite_any_stereo_*.{csv,jsonl,json}
-    ...one trio for every detector and every detector/depth pair...
-    vision_eval_all_trials.csv             combined rows from every matrix run
-    vision_eval_all_summary.json           index of all matrix runs
-    vision_eval_overlays/<run_key>/...     annotated detection images
+    vision_eval_<timestamp>_seed_<seed>/
+      vision_eval_triangulation__yolo_world_*.{csv,jsonl,json}
+      vision_eval_stereo-net__yolo_world__lite_any_stereo_*.{csv,jsonl,json}
+      ...one trio for every detector and every detector/depth pair...
+      vision_eval_all_trials.csv           combined rows from every matrix run
+      vision_eval_all_summary.json         index of all matrix runs
+      vision_eval_overlays/<run_key>/...   annotated detection images
 
 With an explicit output path, the run key is inserted before the file extension
 (``trials.csv`` becomes ``trials_triangulation__yolo_world.csv``). When only one
@@ -753,6 +755,11 @@ def _all_trials_output(args, output_root):
     return _default_output(output_root, "vision_eval_all_trials.csv")
 
 
+def _is_pilot_capture_root(path):
+    """Recognise a pilot capture tree even without an explicit ``--pilot``."""
+    return "pilot_captures" in os.path.abspath(path).split(os.sep)
+
+
 def _capture_root(path):
     """Infer the captures root from an explicit shot or scene directory."""
     path = os.path.abspath(os.path.expanduser(path))
@@ -769,8 +776,8 @@ def _build_parser():
                         help="capture root (default: data/vision/captures, "
                              "or data/vision/pilot_captures with --pilot)")
     parser.add_argument("--pilot", action="store_true",
-                        help="read pilot captures and write default outputs "
-                             "inside the pilot root (explicit paths win)")
+                        help="read pilot captures and name the fresh output "
+                             "directory pilot_vision_eval_* (explicit paths win)")
     parser.add_argument("--capture", default=None,
                         help="evaluate one shot directory or a whole scene "
                              "directory with all of its shots")
@@ -983,6 +990,10 @@ class _ArtifactTracker:
         if absolute not in self._directories:
             self._directories[absolute] = os.path.isdir(absolute)
 
+    def track_new_dir(self, path):
+        """Remember a directory this invocation created for SIGINT cleanup."""
+        self._directories[os.path.abspath(path)] = False
+
     def track(self, *paths):
         """Remember whether each output file existed before this run."""
         for path in paths:
@@ -1056,9 +1067,24 @@ def _run(args, artifacts):
         root = _capture_root(args.capture)
     else:
         root = vision_config.default_capture_dir(pilot=args.pilot)
-    # Pilot outputs stay inside the pilot tree; normal outputs stay beside the
-    # captures tree so they share one data/vision directory.
-    output_root = root if args.pilot else os.path.dirname(root.rstrip(os.sep))
+    seed = args.seed if args.seed is not None else secrets.randbelow(2 ** 32)
+    args.seed = seed
+    rng = random.Random(seed)
+    shots = list(iter_captures(root, args.run_id, args.capture, rng=rng))
+    if args.limit:
+        shots = shots[:args.limit]
+    if not shots:
+        print("No shots found under %s" % root, file=sys.stderr)
+        return 1
+
+    # Every invocation gets its own directory under the shared data tree so
+    # successive runs never overwrite each other. Pilot runs get a distinct
+    # directory prefix. The directory is tracked for SIGINT cleanup.
+    output_root = vision_config.new_eval_run_dir(
+        root, seed=seed,
+        pilot=args.pilot or _is_pilot_capture_root(root))
+    artifacts.track_new_dir(output_root)
+    print("Writing evaluation outputs to %s" % output_root)
 
     args.save_overlays = not args.no_overlays
     args.overlays_dir = (
@@ -1069,15 +1095,6 @@ def _run(args, artifacts):
     if args.save_overlays:
         artifacts.track_dir(args.overlays_dir)
 
-    seed = args.seed if args.seed is not None else secrets.randbelow(2 ** 32)
-    args.seed = seed
-    rng = random.Random(seed)
-    shots = list(iter_captures(root, args.run_id, args.capture, rng=rng))
-    if args.limit:
-        shots = shots[:args.limit]
-    if not shots:
-        print("No shots found under %s" % root, file=sys.stderr)
-        return 1
     print("Processing %d shot(s) in randomized scene/shot order (seed %d)"
           % (len(shots), seed))
 
@@ -1149,6 +1166,7 @@ def _run(args, artifacts):
             "kind": "vision_eval_all",
             "created_at": datetime.now().isoformat(timespec="seconds"),
             "captures_dir": root,
+            "output_dir": output_root,
             "captures": len(shots),
             "shots": len(shots),
             "shot_order": manifests[0]["shot_order"],

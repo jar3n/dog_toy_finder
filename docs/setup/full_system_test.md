@@ -392,8 +392,11 @@ and `software/`: `data/vision/captures/`, `data/vision/vision_eval_*.csv/json`
 and `data/planning/<run_id>/`. Inside the ROS 2 container those paths are under
 `/workspace/data`. Pilot runs use the sibling
 `/workspace/data/vision/pilot_captures/` directory instead; add `--pilot` to
-both `vision_capture` and `vision_eval` to keep pilot captures and their default
-outputs separate. Explicit output paths still override the pilot defaults.
+both `vision_capture` and `vision_eval`. Pilot captures stay in that tree, while
+each `vision_eval` invocation creates a fresh folder under
+`/workspace/data/vision/` for everything it generates (named
+`pilot_vision_eval_*` for pilot runs). Explicit output paths still override the
+defaults.
 
 Calibrate the stereo pair first with
 [camera_calibration.md](camera_calibration.md); put the printed per-eye rectified
@@ -525,7 +528,7 @@ object applies to every model; the per-model/prompt form is documented in
 Score a trial CSV after any manual ground-truth annotation:
 
 ```bash
-ros2 run dog_toy_finder_data llm_trials score "/workspace/data/vision/vision_eval_all_trials.csv"
+ros2 run dog_toy_finder_data llm_trials score "/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_all_trials.csv"
 ros2 run dog_toy_finder_data llm_trials score "/workspace/data/planning/plan1/planning_trials.csv"
 ros2 run dog_toy_finder_data llm_trials aggregate "/workspace/data/planning/plan1/planning_trials.csv" --json
 ```
@@ -567,15 +570,15 @@ To run the test again from the same starting spot:
 ros2 run dog_toy_finder_experiments evaluate_runs "/tmp/toy_search.csv" "/tmp/autonomous_search.csv"
 ros2 run dog_toy_finder_data dataset_summary "/tmp/dog_toy_dataset/run1"
 ros2 run dog_toy_finder_data llm_trials score "/workspace/data/planning/plan1/planning_trials.csv"
-ros2 run dog_toy_finder_data llm_trials score "/workspace/data/vision/vision_eval_all_trials.csv"
+ros2 run dog_toy_finder_data llm_trials score "/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_all_trials.csv"
 
 # Post-collection statistics (paired comparisons across models)
 ros2 run dog_toy_finder_data llm_trials analyze "/workspace/data/planning/plan1/planning_trials.csv" \
     --confidence "0.95" --output "/workspace/data/planning/plan1/planning_analysis.json"
-ros2 run dog_toy_finder_data llm_trials analyze "/workspace/data/vision/vision_eval_all_trials.csv" \
+ros2 run dog_toy_finder_data llm_trials analyze "/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_all_trials.csv" \
     --tolerance "0.25" \
     --bearing-tolerance "5.0" \
-    --confidence "0.95" --output "/workspace/data/vision/vision_eval_analysis.json"
+    --confidence "0.95" --output "/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_analysis.json"
 ```
 
 Metrics reported: success, time/steps to find, path length, vision call count

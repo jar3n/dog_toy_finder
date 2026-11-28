@@ -25,21 +25,23 @@ data/
           scene.json
           shot_01/
             ...
-    vision_eval_triangulation__yolo_world_trials.csv
-    vision_eval_stereo-net__yolo_world__lite_any_stereo_trials.csv
-    ...                                  # one trio per matrix run
-    vision_eval_all_trials.csv
-    vision_eval_all_trials_scored.csv
-    vision_eval_triangulation__yolo_world_results.jsonl
-    vision_eval_stereo-net__yolo_world__lite_any_stereo_results.jsonl
-    vision_eval_triangulation__yolo_world_summary.json
-    vision_eval_stereo-net__yolo_world__lite_any_stereo_summary.json
-    vision_eval_all_summary.json
-    vision_eval_overlays/
-      <run_key>/
-        <run_id>/<capture_id>/.../<object_id>_left.jpg
-        <run_id>/<capture_id>/.../<object_id>_right.jpg
-    vision_eval_analysis.json
+    vision_eval_<timestamp>_seed_<seed>/
+      vision_eval_triangulation__yolo_world_trials.csv
+      vision_eval_stereo-net__yolo_world__lite_any_stereo_trials.csv
+      ...                                # one trio per matrix run
+      vision_eval_all_trials.csv
+      vision_eval_all_trials_scored.csv
+      vision_eval_triangulation__yolo_world_results.jsonl
+      vision_eval_stereo-net__yolo_world__lite_any_stereo_results.jsonl
+      vision_eval_triangulation__yolo_world_summary.json
+      vision_eval_stereo-net__yolo_world__lite_any_stereo_summary.json
+      vision_eval_all_summary.json
+      vision_eval_overlays/
+        <run_key>/
+          <run_id>/<capture_id>/.../<object_id>_left.jpg
+          <run_id>/<capture_id>/.../<object_id>_right.jpg
+      vision_eval_plots/
+      vision_eval_analysis.json
   planning/
     <run_id>/
       planning_trials.csv
@@ -53,13 +55,16 @@ data/
   entered `center_offset_m` and computed `lateral_bearing_deg`). `--shots 1`
   keeps the older flat layout with one pair directly in `<capture_id>/`.
 - `vision/pilot_captures/` is the pilot-only sibling of `vision/captures/`.
-  Add `--pilot` to `vision_capture` and `vision_eval` to keep pilot scenes and
-  their default `vision_eval_*` outputs out of the normal captures tree;
-  explicit `--output-dir`, `--captures-dir`, and output paths still win.
+  Add `--pilot` to `vision_capture` and `vision_eval` to keep pilot scenes in
+  their own capture tree. Every `vision_eval` invocation creates a fresh folder
+  under `vision/` for everything it generates; pilot folders are named
+  `pilot_vision_eval_*`. Explicit `--output-dir`, `--captures-dir`, and output
+  paths still win.
 - `vision_eval_*` files are written by `dog_toy_finder_vision vision_eval`,
-  which replays every shot through the full model matrix in one invocation:
-  every detector for `triangulation` and every detector/depth pair for
-  `stereo-net`. Each run gets its own `trials.csv`, `results.jsonl`, and
+  which replays every shot through the full model matrix in one invocation and
+  creates a new `vision_eval_<timestamp>_seed_<seed>/` folder for its outputs.
+  It evaluates every detector for `triangulation` and every detector/depth pair
+  for `stereo-net`. Each run gets its own `trials.csv`, `results.jsonl`, and
   `summary.json` with a model-qualified `run_key`;
   `vision_eval_all_trials.csv` combines every run's rows for paired analysis,
   and `vision_eval_all_summary.json` indexes the runs and records the host

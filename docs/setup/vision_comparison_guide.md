@@ -206,11 +206,12 @@ target=red ball
 ```
 
 For a pilot run, add `--pilot` to both `vision_capture` and `vision_eval`. That
-uses `/workspace/data/vision/pilot_captures` as the capture root and writes the
-default trial CSV/JSON files inside that same pilot directory, keeping pilot
-data out of `/workspace/data/vision/captures`. An explicit `--output-dir`,
-`--captures-dir`, `--output-csv`, `--results-json`, or `--summary-json` still
-wins.
+uses `/workspace/data/vision/pilot_captures` as the capture root. Every
+`vision_eval` invocation creates a new folder under `/workspace/data/vision/`
+and puts all of its generated files there; pilot folders are named
+`pilot_vision_eval_*`. No generated data is placed in a capture folder. An
+explicit `--output-dir`, `--captures-dir`, `--output-csv`, `--results-json`, or
+`--summary-json` still wins.
 
 `scripts/full_system_eval.conf` defines these defaults. The YAML at `config`
 must be the same file whose per-eye intrinsics and baseline you checked above;
@@ -620,23 +621,26 @@ is generated when `--seed` is omitted, printed once, and reused for all twelve
 matrix runs. Progress lines show the active run key, detector/depth models, and
 the current scene and shot being processed.
 
-Without output overrides, the command writes one CSV/JSONL/summary trio per run,
-for example:
+Without output overrides, the command creates a new folder and writes one
+CSV/JSONL/summary trio per run inside it, for example:
 
 ```text
-/workspace/data/vision/vision_eval_triangulation__yolo_world_*.{csv,jsonl,json}
-/workspace/data/vision/vision_eval_triangulation__yoloe_26_*.{csv,jsonl,json}
-/workspace/data/vision/vision_eval_triangulation__grounding_dino_*.{csv,jsonl,json}
-/workspace/data/vision/vision_eval_stereo-net__yolo_world__lite_any_stereo_*.{csv,jsonl,json}
-...
-/workspace/data/vision/vision_eval_all_trials.csv
-/workspace/data/vision/vision_eval_all_summary.json
-/workspace/data/vision/vision_eval_overlays/<run_key>/<run_id>/<capture_id>/...
+/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/
+  vision_eval_triangulation__yolo_world_*.{csv,jsonl,json}
+  vision_eval_triangulation__yoloe_26_*.{csv,jsonl,json}
+  vision_eval_triangulation__grounding_dino_*.{csv,jsonl,json}
+  vision_eval_stereo-net__yolo_world__lite_any_stereo_*.{csv,jsonl,json}
+  ...
+  vision_eval_all_trials.csv
+  vision_eval_all_summary.json
+  vision_eval_overlays/<run_key>/<run_id>/<capture_id>/...
 ```
 
-With `--pilot`, those defaults move into
-`/workspace/data/vision/pilot_captures/`. If you pass explicit output paths,
-the run key is inserted before the extension; for example
+With `--pilot`, that folder is named
+`/workspace/data/vision/pilot_vision_eval_<timestamp>_seed_<seed>/`. Even if
+`--captures-dir` points at a scene or single shot directory, the new folder is
+still created under the shared data directory rather than beside the images. If
+you pass explicit output paths, the run key is inserted before the extension; for example
 `--output-csv /workspace/data/vision/trials.csv` writes
 `trials_triangulation__yolo_world.csv`,
 `trials_stereo-net__grounding_dino__rt_igevpp.csv`, and so on, plus
@@ -741,13 +745,13 @@ machine-readable summary or paired statistics (objects and shots, not just
 scenes, are the paired observations):
 
 ```bash
-ros2 run dog_toy_finder_data llm_trials aggregate "/workspace/data/vision/vision_eval_all_trials.csv" --json
+ros2 run dog_toy_finder_data llm_trials aggregate "/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_all_trials.csv" --json
 
-ros2 run dog_toy_finder_data llm_trials analyze "/workspace/data/vision/vision_eval_all_trials.csv" \
+ros2 run dog_toy_finder_data llm_trials analyze "/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_all_trials.csv" \
     --tolerance "0.25" \
     --bearing-tolerance "5.0" \
     --confidence "0.95" \
-    --output "/workspace/data/vision/vision_eval_analysis.json"
+    --output "/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_analysis.json"
 ```
 
 The per-run CSVs remain available for individual model inspection. Vision rows
@@ -770,12 +774,12 @@ rows are matched by `run_id` + `ask_id` (the per-object, per-shot ID for
 paired observations.
 
 ```bash
-ros2 run dog_toy_finder_data llm_trials analyze "/workspace/data/vision/vision_eval_all_trials.csv" \
+ros2 run dog_toy_finder_data llm_trials analyze "/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_all_trials.csv" \
     --tolerance "0.25" \
     --bearing-tolerance "5.0" \
     --confidence "0.95" \
-    --output "/workspace/data/vision/vision_eval_analysis.json" \
-    --csv-output /workspace/data/vision/vision_eval_analysis.csv
+    --output "/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_analysis.json" \
+    --csv-output /workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_analysis.csv
 ```
 
 The JSON report contains, for each model/metric: `n`, `mean`, `median`,
@@ -789,7 +793,7 @@ Useful options:
 
 ```bash
 # 99% confidence intervals, and a different matching field
-ros2 run dog_toy_finder_data llm_trials analyze "/workspace/data/vision/vision_eval_all_trials.csv" \
+ros2 run dog_toy_finder_data llm_trials analyze "/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_all_trials.csv" \
     --confidence 0.99 --pair-field run_id,scene --json
 ```
 
@@ -861,12 +865,16 @@ python3 scripts/plot_vision_eval.py \
   --captures-dir data/vision/captures
 ```
 
-The script reads `vision_eval_all_summary.json` and each run's trial CSV; it
-does not contact a model service or re-score captures. It writes
-`vision_eval_plots/` under the captures directory, including overall score,
+The script reads `vision_eval_all_summary.json` and each run's trial CSV from
+the newest `data/vision/vision_eval_<timestamp>_seed_<seed>/` folder (or an
+explicit `--eval-dir`; older outputs kept beside the captures are still found);
+it does not contact a model service or re-score captures. It writes
+`vision_eval_plots/` inside that same eval folder, including overall score,
 detection-only score, resource efficiency, visibility, distance/bearing MAE and
 RMSE, latency, tolerance-rate, latency-vs-accuracy, stereo-net
-detector-by-depth, per-object, per-scene, and scene-difficulty plots.
+detector-by-depth, per-object, per-scene, and scene-difficulty plots. Point it
+at a pilot capture tree or pass `--pilot` to select the newest
+`pilot_vision_eval_*` folder instead.
 `config_metrics.csv` and `config_metrics.json` include the separate per-process
 CPU/RAM/GPU columns alongside the score and accuracy metrics. The
 `per_object_*` and `per_scene_*`

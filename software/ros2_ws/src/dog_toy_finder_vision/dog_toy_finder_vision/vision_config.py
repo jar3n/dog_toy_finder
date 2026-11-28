@@ -9,6 +9,7 @@ The path is normally supplied by ``scripts/full_system_eval.conf`` as
 """
 
 import copy
+import datetime
 import math
 import os
 
@@ -149,6 +150,52 @@ def default_capture_dir(pilot=False):
     if os.path.isdir(os.path.dirname(candidate)):
         return candidate
     return os.path.join(os.getcwd(), "data", "vision", name)
+
+
+def default_data_dir():
+    """Return the repository's shared ``data/vision`` directory."""
+    source_root = os.path.abspath(os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "..", "..", "..", "..", ".."))
+    candidate = os.path.join(source_root, "data", "vision")
+    if os.path.isdir(os.path.dirname(candidate)):
+        return candidate
+    return os.path.join(os.getcwd(), "data", "vision")
+
+
+def data_dir_for(capture_dir=None):
+    """Return the shared ``data/vision`` root containing ``capture_dir``.
+
+    Captures stored beneath a ``data/vision`` tree resolve to that tree's root;
+    other capture roots fall back to the repository's shared data directory.
+    """
+    if capture_dir:
+        current = os.path.abspath(os.path.expanduser(capture_dir))
+        while True:
+            parent = os.path.dirname(current)
+            if os.path.basename(current) == "vision" and \
+                    os.path.basename(parent) == "data":
+                return current
+            if parent == current:
+                break
+            current = parent
+    return default_data_dir()
+
+
+def new_eval_run_dir(capture_dir=None, seed=None, pilot=False, now=None):
+    """Create a fresh output directory for one ``vision_eval`` invocation."""
+    root = data_dir_for(capture_dir)
+    stamp = (now or datetime.datetime.now()).strftime("%Y%m%d_%H%M%S_%f")
+    name = "%svision_eval_%s" % ("pilot_" if pilot else "", stamp)
+    if seed is not None:
+        name += "_seed_%s" % seed
+    path = os.path.join(root, name)
+    suffix = 1
+    while os.path.exists(path):
+        path = os.path.join(root, "%s_%d" % (name, suffix))
+        suffix += 1
+    os.makedirs(path)
+    return path
 
 
 def load_config(path=None):

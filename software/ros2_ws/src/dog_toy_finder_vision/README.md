@@ -290,9 +290,9 @@ ros2 run dog_toy_finder_vision vision_capture \
 
 Add `--pilot` to capture pilot scenes under
 `/workspace/data/vision/pilot_captures` instead of
-`/workspace/data/vision/captures`. An explicit `--output-dir` still wins; use
-the same `--pilot` flag on `vision_eval` so its default trial outputs stay in
-that pilot tree.
+`/workspace/data/vision/captures`. An explicit `--output-dir` still wins. Use
+the same `--pilot` flag on `vision_eval` so its fresh output folder is named
+`pilot_vision_eval_*` instead of `vision_eval_*`.
 
 In a TTY, `vision_capture` stays open for the whole run and groups scenes by
 toy. It first asks:
@@ -380,7 +380,10 @@ ros2 run dog_toy_finder_vision vision_eval \
 ```
 
 Progress lines show the active run key, detector/depth models, and the current
-scene and shot being processed. Defaults are one trio of
+scene and shot being processed. Every invocation creates a fresh
+`/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/` folder for all of
+its generated files, even when `--captures-dir` points at a scene or shot
+directory. Defaults are one trio of
 `vision_eval_<run_key>_{trials.csv,results.jsonl,summary.json}` per matrix run,
 for example `vision_eval_triangulation__yolo_world_*` and
 `vision_eval_stereo-net__yolo_world__lite_any_stereo_*`, plus a combined

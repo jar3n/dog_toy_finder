@@ -29,7 +29,8 @@ only for the retired ML path), then `gt_*` ground-truth fields, then metrics
 computed by `score`.
 
 Trial data lives in the repository's `data/` folder, next to `hardware/` and
-`software/`: `data/vision/captures/`, `data/vision/vision_eval_*` files, and
+`software/`: `data/vision/captures/`, a fresh
+`data/vision/vision_eval_<timestamp>_seed_<seed>/` folder per evaluation, and
 `data/planning/<run_id>/`. Inside the ROS 2 container the same paths are under
 `/workspace/data`.
 
@@ -69,7 +70,7 @@ With `--shots "3"`, each scene stores `scene.json` plus `shot_01/` through
 each shot directory contains `left.jpg`, `right.jpg`, and `meta.json`. All shots
 of a scene share the same ground truth. `--shots "1"` keeps the older flat
 layout with the three files directly in `<capture_id>/`. The `gt_*` columns in
-`/workspace/data/vision/vision_eval_all_trials.csv` are copied from each shot's
+`/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_all_trials.csv` are copied from each shot's
 `meta.json`, including `gt_center_offset_m` and `gt_lateral_bearing_deg`; no
 spreadsheet annotation is required. Both pipelines also emit `distance_m`,
 `center_offset_m`, and `lateral_bearing_deg` on every live answer. Lateral offset
@@ -77,10 +78,11 @@ and bearing are positive to the robot's left (ROS `+y`); no coarse side label is
 emitted or accepted.
 
 `vision_eval` writes one scored row per model per object per shot in each
-matrix run's CSV, with the columns already filled. One invocation runs every
-detector for `triangulation` and every detector/depth pair for `stereo-net`, and
-also writes `vision_eval_all_trials.csv` with all runs' rows for paired
-statistics. Every object in a scene is scored: the primary toy plus
+matrix run's CSV, with the columns already filled. One invocation creates a
+fresh output folder, runs every detector for `triangulation` and every
+detector/depth pair for `stereo-net`, and writes `vision_eval_all_trials.csv`
+with all runs' rows for paired statistics in that same folder. Every object in a
+scene is scored: the primary toy plus
 each `additional_objects` entry, using that object's own ground truth. The
 primary object keeps the historic `ask_id` (`<capture_id>_shot_NN`, or
 `<capture_id>` for flat captures); additional objects append `__additional_NN`,
@@ -134,7 +136,7 @@ Score after entering the ground truth (offline `vision_eval` output is already
 scored, but re-scoring is safe after manual annotation):
 
 ```bash
-ros2 run dog_toy_finder_data llm_trials score "/workspace/data/vision/vision_eval_all_trials.csv"
+ros2 run dog_toy_finder_data llm_trials score "/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_all_trials.csv"
 ros2 run dog_toy_finder_data llm_trials score \
     /workspace/data/planning/plan1/planning_trials.csv --tolerance 0.3
 ros2 run dog_toy_finder_data llm_trials aggregate \
@@ -149,10 +151,10 @@ writing a file.
 After collection and annotation, run statistical analysis:
 
 ```bash
-ros2 run dog_toy_finder_data llm_trials analyze "/workspace/data/vision/vision_eval_all_trials.csv" \
+ros2 run dog_toy_finder_data llm_trials analyze "/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_all_trials.csv" \
     --tolerance "0.25" \
     --bearing-tolerance "5.0" \
-    --output "/workspace/data/vision/vision_eval_analysis.json"
+    --output "/workspace/data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_analysis.json"
 ```
 
 This writes `<name>_analysis.json` with per-model mean/median/std/confidence

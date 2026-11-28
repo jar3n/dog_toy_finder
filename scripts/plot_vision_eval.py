@@ -11,12 +11,18 @@ Example::
 
     python3 scripts/plot_vision_eval.py \
         --captures-dir data/vision/captures
+
+``vision_eval`` creates a fresh ``data/vision/vision_eval_<timestamp>_seed_<seed>``
+directory for every invocation. This script uses the newest matching directory,
+or an explicit ``--eval-dir``, and writes its plots inside that same directory.
+Older outputs kept directly in the data or captures directory are still found.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import glob
 import json
 import math
 import os
@@ -898,22 +904,67 @@ def write_report(path, configs, combined, images, subtitle, drilldown=None):
         handle.write("\n".join(lines))
 
 
+def _vision_data_dir(path):
+    """Return the shared data/vision root containing ``path``, if any."""
+    current = os.path.abspath(path)
+    while True:
+        parent = os.path.dirname(current)
+        if (os.path.basename(current) == "vision"
+                and os.path.basename(parent) == "data"):
+            return current
+        if parent == current:
+            break
+        current = parent
+    return os.path.dirname(os.path.abspath(path).rstrip(os.sep))
+
+
+def _find_eval_dir(captures_dir, pilot, explicit=None):
+    """Resolve the per-invocation directory holding a completed matrix."""
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+    summary = "vision_eval_all_summary.json"
+    if os.path.isfile(os.path.join(captures_dir, summary)):
+        return captures_dir
+    data_dir = _vision_data_dir(captures_dir)
+    pattern = "pilot_vision_eval_*" if pilot else "vision_eval_*"
+    candidates = [
+        path for path in glob.glob(os.path.join(data_dir, pattern))
+        if os.path.isdir(path)
+        and os.path.isfile(os.path.join(path, summary))]
+    if candidates:
+        return max(candidates, key=os.path.getmtime)
+    for directory in (data_dir, captures_dir):
+        if os.path.isfile(os.path.join(directory, summary)):
+            return directory
+    raise SystemExit(
+        "No vision_eval_all_summary.json found under %s or %s"
+        % (data_dir, captures_dir))
+
+
 def main(argv=None):
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--captures-dir",
         default=os.path.join(repo_root, "data", "vision", "captures"),
-        help="directory containing vision_eval_* outputs")
+        help="capture directory; the newest matching eval folder is used")
+    parser.add_argument(
+        "--eval-dir", default=None,
+        help="specific vision_eval_<timestamp>_seed_<seed> directory to plot")
+    parser.add_argument(
+        "--pilot", action="store_true",
+        help="select pilot_vision_eval_* folders (auto-detected for pilot captures)")
     parser.add_argument(
         "--output-dir", default=None,
-        help="plot output directory (default: <captures-dir>/vision_eval_plots)")
+        help="plot output directory (default: <eval-dir>/vision_eval_plots)")
     args = parser.parse_args(argv)
 
     captures_dir = os.path.abspath(os.path.expanduser(args.captures_dir))
+    pilot = args.pilot or "pilot_captures" in captures_dir.split(os.sep)
+    output_root = _find_eval_dir(captures_dir, pilot, args.eval_dir)
     output_dir = os.path.abspath(os.path.expanduser(
-        args.output_dir or os.path.join(captures_dir, "vision_eval_plots")))
-    combined_path = os.path.join(captures_dir, "vision_eval_all_summary.json")
+        args.output_dir or os.path.join(output_root, "vision_eval_plots")))
+    combined_path = os.path.join(output_root, "vision_eval_all_summary.json")
     with open(combined_path) as handle:
         combined = json.load(handle)
     run_keys = combined.get("run_keys") or []
@@ -924,10 +975,10 @@ def main(argv=None):
     run_rows = {}
     for run_key in run_keys:
         run_rows[run_key] = read_trials(os.path.join(
-            captures_dir, "vision_eval_%s_trials.csv" % run_key))
+            output_root, "vision_eval_%s_trials.csv" % run_key))
     configs = []
     for run_key in run_keys:
-        config = read_config(captures_dir, run_key, rows=run_rows[run_key])
+        config = read_config(output_root, run_key, rows=run_rows[run_key])
         annotate_rows(run_rows[run_key], config)
         configs.append(config)
     all_rows = [row for rows in run_rows.values() for row in rows]
