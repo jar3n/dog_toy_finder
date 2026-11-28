@@ -48,6 +48,17 @@ VISION_FIELDS = [
     "visible_correct", "distance_error_m",
     "distance_within_tolerance", "bearing_error_deg", "bearing_within_tolerance",
     "obstacle_correct", "score",
+    "detector_cpu_percent_avg", "detector_cpu_percent_peak",
+    "detector_ram_rss_mb_avg", "detector_ram_rss_mb_peak",
+    "detector_gpu_memory_mb_avg", "detector_gpu_memory_mb_peak",
+    "detector_gpu_utilization_percent_avg",
+    "detector_gpu_utilization_percent_peak",
+    "depth_cpu_percent_avg", "depth_cpu_percent_peak",
+    "depth_ram_rss_mb_avg", "depth_ram_rss_mb_peak",
+    "depth_gpu_memory_mb_avg", "depth_gpu_memory_mb_peak",
+    "depth_gpu_utilization_percent_avg",
+    "depth_gpu_utilization_percent_peak",
+    "resource_efficiency", "overall_score",
 ]
 
 PLANNING_FIELDS = [
@@ -59,6 +70,9 @@ PLANNING_FIELDS = [
 
 VISION_GT_FIELDS = [f for f in VISION_FIELDS if f.startswith("gt_")]
 PLANNING_GT_FIELDS = [f for f in PLANNING_FIELDS if f.startswith("gt_")]
+# Resource-efficiency and overall-score columns are written by vision_eval
+# after every configuration has finished, so they are not recomputed by
+# `score_rows` and are deliberately absent here.
 VISION_METRIC_FIELDS = [
     "visible_correct", "distance_error_m",
     "distance_within_tolerance", "bearing_error_deg", "bearing_within_tolerance",
@@ -440,6 +454,10 @@ def aggregate(rows, distance_tolerance=0.25, bearing_tolerance=5.0):
                 "obstacle_accuracy": _rate(
                     [r.get("obstacle_correct") for r in model_rows]),
                 "mean_score": _mean([r.get("score") for r in model_rows]),
+                "resource_efficiency": _mean(
+                    [r.get("resource_efficiency") for r in model_rows]),
+                "mean_overall_score": _mean(
+                    [r.get("overall_score") for r in model_rows]),
             })
         else:
             summary.update({

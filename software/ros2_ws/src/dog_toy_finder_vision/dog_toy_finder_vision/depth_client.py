@@ -4,7 +4,8 @@ The ROS container has no torch or dense-stereo checkpoints. For the ``stereo-net
 pipeline it sends the two rectified JPEGs plus the pixels to sample (all mask
 pixels, or a small window around a box centre) to the service on the computer
 and receives the median disparity and derived depth. ``unload`` releases the
-host depth model between pipeline configurations.
+host depth model between pipeline configurations. ``metrics`` and
+``reset_metrics`` read the service process's CPU/RAM/GPU usage per run.
 
 ``STEREO_SERVICE_URL`` overrides the ``stereo-net.service_url`` config key when set
 in the container environment.
@@ -140,4 +141,54 @@ def unload(config):
     if not isinstance(body, dict) or not body.get("ok"):
         raise RuntimeError("Stereo depth service at %s returned %r on /unload"
                            % (url, body))
+    return body
+
+
+def _metrics_timeout(config):
+    return min(float(vision_config.get(
+        config, "stereo-net", "timeout_s", default=180)), 5.0)
+
+
+def metrics(config):
+    """Return the depth service's per-process CPU/RAM/GPU usage."""
+    url = service_url(config).rstrip("/") + "/metrics"
+    try:
+        with urllib.request.urlopen(url, timeout=_metrics_timeout(config)) as response:
+            body = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")[:500]
+        raise RuntimeError(
+            "Stereo depth service at %s returned HTTP %s on /metrics: %s"
+            % (url, error.code, detail)) from error
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise RuntimeError(
+            "Cannot read depth service metrics at %s (%s)" % (url, error)) from error
+    if not isinstance(body, dict) or not body.get("ok"):
+        raise RuntimeError("Stereo depth service at %s returned %r on /metrics"
+                           % (url, body))
+    return body
+
+
+def reset_metrics(config):
+    """Start a fresh metrics window for the depth service process."""
+    url = service_url(config).rstrip("/") + "/metrics/reset"
+    request = urllib.request.Request(
+        url, data=b"{}", headers={"Content-Type": "application/json"},
+        method="POST")
+    try:
+        with urllib.request.urlopen(
+                request, timeout=_metrics_timeout(config)) as response:
+            body = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")[:500]
+        raise RuntimeError(
+            "Stereo depth service at %s returned HTTP %s on /metrics/reset: %s"
+            % (url, error.code, detail)) from error
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise RuntimeError(
+            "Cannot reset depth service metrics at %s (%s)" % (url, error)) from error
+    if not isinstance(body, dict) or not body.get("ok"):
+        raise RuntimeError(
+            "Stereo depth service at %s returned %r on /metrics/reset"
+            % (url, body))
     return body

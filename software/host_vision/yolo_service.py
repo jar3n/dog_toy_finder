@@ -20,10 +20,12 @@ Usage (see scripts/start_yolo_service.sh for venv/weight setup)::
 
 Endpoints::
 
-    GET  /health    -> {"ok": true, "configured": ..., "detector": ..., "loaded": ...}
-    POST /configure -> {"ok": true, "detector": ..., "model": ..., "weights": ...}
-    POST /detect    -> {"model": ..., "detections": [[left...], [right...]]}
-    POST /unload    -> {"ok": true, "unloaded": true|false}
+    GET  /health        -> {"ok": true, "configured": ..., "detector": ..., "loaded": ...}
+    GET  /metrics       -> per-process CPU/RAM/GPU usage for this service
+    POST /metrics/reset -> start a fresh metrics window
+    POST /configure     -> {"ok": true, "detector": ..., "model": ..., "weights": ...}
+    POST /detect        -> {"model": ..., "detections": [[left...], [right...]]}
+    POST /unload        -> {"ok": true, "unloaded": true|false}
 
 ``/unload`` releases the loaded detector and its cache without stopping the
 HTTP process, so the evaluator can tear one pipeline down before loading models
@@ -45,6 +47,7 @@ REPO_ROOT = HOST_VISION.parents[1]
 sys.path.insert(0, str(REPO_ROOT / "software" / "host_vision"))
 
 import detectors  # noqa: E402
+import process_metrics  # noqa: E402
 
 MODELS_DIR = HOST_VISION / "models"
 DEFAULT_PORT = 5006
@@ -62,6 +65,7 @@ _MODEL = None
 _MODEL_NAME = ""
 _WEIGHTS = ""
 _DETECTOR = None
+_METRICS = process_metrics.ProcessMetrics()
 
 
 def default_weights(detector):
@@ -219,17 +223,23 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        if self.path.split("?")[0] != "/health":
-            self._json(404, {"error": "not found"})
+        route = self.path.split("?")[0]
+        if route == "/health":
+            self._json(200, {
+                "ok": True,
+                "configured": bool(_CONFIG),
+                "detector": _DETECTOR,
+                "model": _MODEL_NAME,
+                "weights": _WEIGHTS,
+                "loaded": _MODEL is not None,
+            })
             return
-        self._json(200, {
-            "ok": True,
-            "configured": bool(_CONFIG),
-            "detector": _DETECTOR,
-            "model": _MODEL_NAME,
-            "weights": _WEIGHTS,
-            "loaded": _MODEL is not None,
-        })
+        if route == "/metrics":
+            body = {"ok": True, "service": "detector"}
+            body.update(_METRICS.summary())
+            self._json(200, body)
+            return
+        self._json(404, {"error": "not found"})
 
     def do_POST(self):
         route = self.path.split("?")[0]
@@ -238,6 +248,11 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
         except (ValueError, UnicodeDecodeError) as error:
             self._json(400, {"error": "invalid JSON body: %s" % error})
+            return
+        if route == "/metrics/reset":
+            _METRICS.reset()
+            self._json(200, {"ok": True, "service": "detector",
+                             "reset": True})
             return
         if route == "/configure":
             try:
@@ -325,6 +340,7 @@ def main(argv=None):
         })
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
+    _METRICS.start()
     print("Detector service on http://%s:%d" % (args.host, args.port),
           flush=True)
     if args.detector:

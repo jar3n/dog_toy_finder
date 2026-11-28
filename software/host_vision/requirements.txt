@@ -19,4 +19,5 @@ imageio
 huggingface_hub
 pillow
 numpy
+psutil
 pyyaml

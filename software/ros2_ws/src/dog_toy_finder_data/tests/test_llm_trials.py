@@ -161,6 +161,41 @@ class VisionMetricsTests(unittest.TestCase):
             self.assertEqual(metrics[field], "")
         self.assertNotIn("position_correct", llm_trials.VISION_METRIC_FIELDS)
 
+    def test_score_rows_preserves_resource_scoring_columns(self):
+        row = {
+            "kind": "vision",
+            "target_visible": "False",
+            "gt_target_visible": "False",
+            "score": 1.0,
+            "resource_efficiency": 0.8,
+            "overall_score": 0.93,
+        }
+        llm_trials.score_rows([row])
+        self.assertEqual(row["score"], 1.0)
+        self.assertEqual(row["resource_efficiency"], 0.8)
+        self.assertEqual(row["overall_score"], 0.93)
+        summary = llm_trials.aggregate([row])[0]
+        self.assertEqual(summary["resource_efficiency"], 0.8)
+        self.assertEqual(summary["mean_overall_score"], 0.93)
+
+    def test_vision_fields_have_separate_resource_columns(self):
+        expected = (
+            "detector_cpu_percent_avg", "detector_cpu_percent_peak",
+            "detector_ram_rss_mb_avg", "detector_ram_rss_mb_peak",
+            "detector_gpu_memory_mb_avg", "detector_gpu_memory_mb_peak",
+            "detector_gpu_utilization_percent_avg",
+            "detector_gpu_utilization_percent_peak",
+            "depth_cpu_percent_avg", "depth_cpu_percent_peak",
+            "depth_ram_rss_mb_avg", "depth_ram_rss_mb_peak",
+            "depth_gpu_memory_mb_avg", "depth_gpu_memory_mb_peak",
+            "depth_gpu_utilization_percent_avg",
+            "depth_gpu_utilization_percent_peak",
+            "resource_efficiency", "overall_score",
+        )
+        for field in expected:
+            self.assertIn(field, llm_trials.VISION_FIELDS)
+            self.assertNotIn(field, llm_trials.VISION_METRIC_FIELDS)
+
 
 class PlanningMetricsTests(unittest.TestCase):
     def test_expected_action_and_args_are_found(self):

@@ -589,7 +589,10 @@ curl http://localhost:5007/health
 
 The responses include `configured` and `loaded` flags; they stay `false` until a
 client sends `POST /configure` and the first inference request loads the
-weights. Stop both services when finished:
+weights. Each service also exposes `GET /metrics` and `POST /metrics/reset` for
+its own process-level CPU, RAM, and GPU usage. `vision_eval` resets those windows
+before a run and reads them before unloading the run's models. Stop both services
+when finished:
 
 ```bash
 ./scripts/stop_host_vision_services.sh
@@ -653,7 +656,8 @@ two additional objects makes it nine. The primary object keeps the historic
 shot `ask_id` (`<capture_id>_shot_NN`, or `<capture_id>` for flat captures),
 while additional objects append `__additional_01`, `__additional_02`, and so
 on, so each object is paired with itself across models while shots and objects
-stay distinct. The CSV schema is unchanged. For `triangulation` the `model` column
+stay distinct. The detection and ground-truth columns are unchanged; resource
+columns are added as described below. For `triangulation` the `model` column
 is reported by the host detector service (falling back to `open_vocab.name`),
 answers carry `method=triangulation`, and matched detections report
 `distance_source=stereo_triangulation`. For `stereo-net` the `model` column is
@@ -667,10 +671,26 @@ distance, offset, and bearing for `additional_*`; no spreadsheet annotation is
 needed. Each per-run summary manifest records the pipeline, detector backend,
 depth backend (for `stereo-net`), its `run_key`, the shared `shuffle_seed`, the
 resulting `shot_order` (paths relative to `--captures-dir`), `scene_order`,
-`shots_per_scene`, and `objects_per_scene`. `vision_eval_all_trials.csv`
-contains every matrix run's rows for paired analysis, and
-`vision_eval_all_summary.json` lists all runs, their output paths, row and
-object counts, models, unload statuses, and any failed runs or pipelines.
+`shots_per_scene`, and `objects_per_scene`. It also records `resource_metrics`
+with one entry per host service process used by that run: average/peak/current
+CPU percentage, RSS/VMS RAM in MB and percent, and NVIDIA process GPU memory in
+MB plus GPU-wide utilization. The GPU memory field is per process; utilization
+is device-wide because `nvidia-smi` does not expose per-process percentages.
+A missing service or GPU is recorded as unavailable and does not fail the run.
+`vision_eval` also writes the service's per-run CPU average/peak, RSS RAM
+average/peak, GPU process-memory average/peak, and GPU-wide utilization
+average/peak into separate `detector_*` and `depth_*` CSV columns; blanks mean
+that service or metric was unavailable. After all configurations finish, it
+normalizes detector/depth CPU average, RSS RAM peak, GPU process-memory peak,
+and GPU-wide utilization across the successful runs so the lowest-using run has
+efficiency `1.0` and the highest-using run `0.0`. It writes `resource_efficiency`
+and `overall_score = 0.65 × score + 0.35 × resource_efficiency` into every trial
+row and records the weights and per-component scores in each manifest. When no
+metrics are available, `overall_score` falls back to the detection-only `score`.
+`vision_eval_all_trials.csv` contains every matrix run's rows for paired
+analysis, and `vision_eval_all_summary.json` lists all runs, their output paths,
+row and object counts, models, resource metrics, unload statuses, and any failed
+runs or pipelines.
 
 Each run also writes annotated JPEGs under
 `vision_eval_overlays/<run_key>/<run_id>/<capture_id>/...`. For every scored
@@ -809,7 +829,14 @@ Fill in the answer and ground-truth columns (including
 | `distance_error_m` | Absolute error in metres, against the mean when several ground-truth measurements are recorded. |
 | `distance_within_tolerance` | Error is within `--tolerance`. |
 | `obstacle_correct` | Obstacle description matches. |
-| `score` | Mean of the checks that apply to that row. |
+| `score` | Detection-only mean of the checks that apply to that row. |
+| `detector_cpu_percent_avg`, `detector_cpu_percent_peak` | Detector service CPU use for the run. |
+| `detector_ram_rss_mb_avg`, `detector_ram_rss_mb_peak` | Detector service resident RAM for the run. |
+| `detector_gpu_memory_mb_avg`, `detector_gpu_memory_mb_peak` | Detector process GPU memory for the run. |
+| `detector_gpu_utilization_percent_avg`, `detector_gpu_utilization_percent_peak` | GPU-wide utilization while the detector service ran. |
+| `depth_*` | Same resource columns for the depth service; blank when `triangulation` does not use it. |
+| `resource_efficiency` | `0–1` efficiency from CPU, RAM, and GPU usage across the matrix (`1` = lowest usage). |
+| `overall_score` | `0.65 × score + 0.35 × resource_efficiency`; equals `score` when resource metrics are unavailable. |
 
 Each summary manifest also reports `bearing_mae_deg` and
 `bearing_within_rate` for each `model` value reported by its pipeline (detector
@@ -822,6 +849,31 @@ answer as correct. A spurious detection in that scene is marked wrong, and its
 overlay is labelled `FALSE POSITIVE` rather than a normal hit. Blank
 ground-truth fields are ignored, so partial annotation still produces useful
 results.
+
+## Plotting a completed matrix
+
+After a full matrix evaluation, generate comparison plots and a metrics table
+from the same outputs with matplotlib:
+
+```bash
+python3 -m pip install -r scripts/requirements-vision-plots.txt
+python3 scripts/plot_vision_eval.py \
+  --captures-dir data/vision/captures
+```
+
+The script reads `vision_eval_all_summary.json` and each run's trial CSV; it
+does not contact a model service or re-score captures. It writes
+`vision_eval_plots/` under the captures directory, including overall score,
+detection-only score, resource efficiency, visibility, distance/bearing MAE and
+RMSE, latency, tolerance-rate, latency-vs-accuracy, stereo-net
+detector-by-depth, per-object, per-scene, and scene-difficulty plots.
+`config_metrics.csv` and `config_metrics.json` include the separate per-process
+CPU/RAM/GPU columns alongside the score and accuracy metrics. The
+`per_object_*` and `per_scene_*`
+CSV/JSON tables, and `README.md` in that directory contain the underlying values
+and a short summary. The drill-down tables aggregate the same trial rows by
+scene, object label, and scene/object/configuration. Pass `--output-dir DIR` to
+place them elsewhere.
 
 ## Experiment discipline
 

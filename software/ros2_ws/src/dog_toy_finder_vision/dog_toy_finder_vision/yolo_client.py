@@ -5,7 +5,8 @@ JPEGs and text class prompts to the service running on the computer (host
 networking makes ``localhost`` reachable from the container), and receives plain
 Python detection dictionaries back. ``detect`` sends both eyes for triangulation;
 ``detect_one`` sends only the left eye for the dense-stereo ``stereo-net`` pipeline.
-``unload`` releases the host model between pipeline configurations.
+``unload`` releases the host model between pipeline configurations. ``metrics``
+and ``reset_metrics`` read the service process's CPU/RAM/GPU usage per run.
 
 ``YOLO_SERVICE_URL`` overrides the ``open_vocab.service_url`` config key when
 set in the container environment.
@@ -156,4 +157,54 @@ def unload(config):
     if not isinstance(body, dict) or not body.get("ok"):
         raise RuntimeError("YOLO detector service at %s returned %r on /unload"
                            % (url, body))
+    return body
+
+
+def _metrics_timeout(config):
+    return min(float(vision_config.get(
+        config, "open_vocab", "timeout_s", default=60)), 5.0)
+
+
+def metrics(config):
+    """Return the detector service's per-process CPU/RAM/GPU usage."""
+    url = service_url(config).rstrip("/") + "/metrics"
+    try:
+        with urllib.request.urlopen(url, timeout=_metrics_timeout(config)) as response:
+            body = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")[:500]
+        raise RuntimeError(
+            "YOLO detector service at %s returned HTTP %s on /metrics: %s"
+            % (url, error.code, detail)) from error
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise RuntimeError(
+            "Cannot read detector service metrics at %s (%s)" % (url, error)) from error
+    if not isinstance(body, dict) or not body.get("ok"):
+        raise RuntimeError("YOLO detector service at %s returned %r on /metrics"
+                           % (url, body))
+    return body
+
+
+def reset_metrics(config):
+    """Start a fresh metrics window for the detector service process."""
+    url = service_url(config).rstrip("/") + "/metrics/reset"
+    request = urllib.request.Request(
+        url, data=b"{}", headers={"Content-Type": "application/json"},
+        method="POST")
+    try:
+        with urllib.request.urlopen(
+                request, timeout=_metrics_timeout(config)) as response:
+            body = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")[:500]
+        raise RuntimeError(
+            "YOLO detector service at %s returned HTTP %s on /metrics/reset: %s"
+            % (url, error.code, detail)) from error
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise RuntimeError(
+            "Cannot reset detector service metrics at %s (%s)" % (url, error)) from error
+    if not isinstance(body, dict) or not body.get("ok"):
+        raise RuntimeError(
+            "YOLO detector service at %s returned %r on /metrics/reset"
+            % (url, body))
     return body

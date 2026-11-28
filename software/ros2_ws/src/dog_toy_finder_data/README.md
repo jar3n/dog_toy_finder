@@ -164,6 +164,11 @@ to override matching.
 
 Vision metrics: `visible_correct`, `lateral_bearing_deg`, `bearing_error_deg`,
 `bearing_within_tolerance`, `distance_error_m`, `distance_within_tolerance`,
-`obstacle_correct`, `score`.
+`obstacle_correct`, `score`, per-process CPU/RAM/GPU columns,
+`resource_efficiency`, and `overall_score`. The resource columns are prefixed
+`detector_` or `depth_` and include average/peak CPU percent, resident RAM MB,
+GPU process memory MB, and GPU-wide utilization percent. `score` stays
+detection-only; `vision_eval` adds the resource columns after each run and adds
+the efficiency/overall columns after comparing all evaluated configs.
 Planning metrics: `action_mentioned`, `args_mentioned`, and `score` (from
 `gt_success` when recorded).

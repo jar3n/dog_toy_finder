@@ -1,0 +1,1057 @@
+#!/usr/bin/env python3
+"""Plot and tabulate every vision_eval pipeline configuration with matplotlib.
+
+The evaluator writes one trial CSV and one summary manifest per matrix run plus
+a combined manifest. This script reads those generated files and produces
+comparison plots without contacting a host vision service.
+
+Dependencies: see ``scripts/requirements-vision-plots.txt``.
+
+Example::
+
+    python3 scripts/plot_vision_eval.py \
+        --captures-dir data/vision/captures
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import os
+import re
+from datetime import datetime
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.patheffects as pe
+import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+from matplotlib.ticker import MaxNLocator
+
+DETECTORS = ("yolo_world", "yoloe_26", "grounding_dino")
+DEPTHS = ("lite_any_stereo", "fast_foundation_stereo", "rt_igevpp")
+
+RESOURCE_COLUMNS = {
+    "detector_cpu": ("detector_cpu_percent_avg", "detector_cpu_percent_peak"),
+    "detector_ram": ("detector_ram_rss_mb_avg", "detector_ram_rss_mb_peak"),
+    "detector_gpu_memory": (
+        "detector_gpu_memory_mb_avg", "detector_gpu_memory_mb_peak"),
+    "detector_gpu_utilization": (
+        "detector_gpu_utilization_percent_avg",
+        "detector_gpu_utilization_percent_peak"),
+    "depth_cpu": ("depth_cpu_percent_avg", "depth_cpu_percent_peak"),
+    "depth_ram": ("depth_ram_rss_mb_avg", "depth_ram_rss_mb_peak"),
+    "depth_gpu_memory": (
+        "depth_gpu_memory_mb_avg", "depth_gpu_memory_mb_peak"),
+    "depth_gpu_utilization": (
+        "depth_gpu_utilization_percent_avg",
+        "depth_gpu_utilization_percent_peak"),
+}
+RESOURCE_CSV_FIELDS = tuple(
+    field for pair in RESOURCE_COLUMNS.values() for field in pair)
+
+DETECTOR_LABELS = {
+    "yolo_world": "YOLO-World",
+    "yoloe_26": "YOLOE-26",
+    "grounding_dino": "Grounding DINO",
+}
+DEPTH_LABELS = {
+    "lite_any_stereo": "LiteAnyStereo",
+    "fast_foundation_stereo": "FastFoundation",
+    "rt_igevpp": "RT-IGEVPP",
+}
+DETECTOR_COLORS = {
+    "yolo_world": "#1f77b4",
+    "yoloe_26": "#ff7f0e",
+    "grounding_dino": "#9467bd",
+}
+
+plt.rcParams.update({
+    "figure.facecolor": "white",
+    "axes.facecolor": "white",
+    "axes.grid": True,
+    "axes.axisbelow": True,
+    "axes.edgecolor": "#cccccc",
+    "axes.labelcolor": "#444444",
+    "axes.titlesize": 13,
+    "axes.titleweight": "bold",
+    "grid.alpha": 0.30,
+    "grid.color": "#cccccc",
+    "text.color": "#222222",
+    "xtick.color": "#555555",
+    "ytick.color": "#333333",
+    "font.size": 10,
+})
+
+
+def as_float(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def as_rate(value):
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    if text in ("true", "1", "yes", "y"):
+        return 1.0
+    if text in ("false", "0", "no", "n"):
+        return 0.0
+    return as_float(text)
+
+
+def stats(values):
+    finite = [float(value) for value in values
+              if value is not None and math.isfinite(float(value))]
+    if not finite:
+        return {"n": 0, "mean": None, "ci95": 0.0, "rmse": None,
+                "min": None, "max": None}
+    mean = sum(finite) / len(finite)
+    rmse = math.sqrt(sum(value * value for value in finite) / len(finite))
+    if len(finite) > 1:
+        variance = sum((value - mean) ** 2 for value in finite) / (
+            len(finite) - 1)
+        sem = math.sqrt(variance / len(finite))
+        ci95 = 1.96 * sem
+    else:
+        ci95 = 0.0
+    return {
+        "n": len(finite),
+        "mean": mean,
+        "ci95": ci95,
+        "rmse": rmse,
+        "min": min(finite),
+        "max": max(finite),
+    }
+
+
+def read_trials(path):
+    with open(path, newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def read_config(captures_dir, run_key, rows=None):
+    summary_path = os.path.join(
+        captures_dir, "vision_eval_%s_summary.json" % run_key)
+    trials_path = os.path.join(
+        captures_dir, "vision_eval_%s_trials.csv" % run_key)
+    with open(summary_path) as handle:
+        summary = json.load(handle)
+    if rows is None:
+        rows = read_trials(trials_path)
+
+    pipeline = summary.get("pipeline") or (
+        "triangulation" if run_key.startswith("triangulation") else "stereo-net")
+    detector = summary.get("detector_backend") or next(
+        (name for name in DETECTORS if name in run_key), "unknown")
+    depth = summary.get("depth_backend") or next(
+        (name for name in DEPTHS if name in run_key), None)
+    summary_rows = summary.get("summary") or []
+    model = summary.get("models") or []
+    model_name = model[0] if isinstance(model, list) and model else (
+        summary_rows[0].get("model", "") if summary_rows else "")
+
+    columns = {
+        "score": [
+            as_float(row.get("overall_score"))
+            if str(row.get("overall_score") or "").strip()
+            else as_float(row.get("score"))
+            for row in rows],
+        "detection_score": [as_float(row.get("score")) for row in rows],
+        "resource_efficiency": [
+            as_float(row.get("resource_efficiency")) for row in rows],
+        "latency": [as_float(row.get("latency_s")) for row in rows],
+        "visible": [as_rate(row.get("visible_correct")) for row in rows],
+        "distance_ok": [
+            as_rate(row.get("distance_within_tolerance")) for row in rows],
+        "distance_error": [
+            as_float(row.get("distance_error_m")) for row in rows],
+        "bearing_ok": [
+            as_rate(row.get("bearing_within_tolerance")) for row in rows],
+        "bearing_error": [
+            as_float(row.get("bearing_error_deg")) for row in rows],
+        "obstacle": [as_rate(row.get("obstacle_correct")) for row in rows],
+    }
+    for field in RESOURCE_CSV_FIELDS:
+        columns[field] = [as_float(row.get(field)) for row in rows]
+    out = {
+        "run_key": run_key,
+        "pipeline": pipeline,
+        "detector": detector,
+        "depth": depth,
+        "model": model_name,
+        "rows": len(rows),
+        "errors": sum(1 for row in rows if str(row.get("error") or "").strip()),
+        "trials_csv": trials_path,
+        "summary_json": summary_path,
+    }
+    for name, values in columns.items():
+        out[name] = stats(values)
+    for source, target in (("distance_error", "distance_rmse"),
+                           ("bearing_error", "bearing_rmse")):
+        out[target] = {
+            "n": out[source]["n"],
+            "mean": out[source]["rmse"],
+            "ci95": 0.0,
+            "rmse": out[source]["rmse"],
+            "min": None,
+            "max": None,
+        }
+    if pipeline == "triangulation":
+        out["short"] = "T · %s" % DETECTOR_LABELS.get(detector, detector)
+        out["detail"] = "triangulation / %s" % detector
+    else:
+        out["short"] = "S · %s + %s" % (
+            DETECTOR_LABELS.get(detector, detector),
+            DEPTH_LABELS.get(depth, depth or "?"))
+        out["detail"] = "stereo-net / %s / %s" % (detector, depth)
+    return out
+
+
+METRIC_FIELDS = (
+    "rows", "shots", "errors",
+    "score_mean", "score_ci95",
+    "detection_score_mean", "detection_score_ci95",
+    "resource_efficiency_mean", "resource_efficiency_ci95",
+    "visible_mean", "visible_ci95",
+    "distance_ok_mean", "distance_mae_m", "distance_mae_ci95",
+    "distance_rmse_m", "distance_n",
+    "bearing_ok_mean", "bearing_mae_deg", "bearing_mae_ci95",
+    "bearing_rmse_deg", "bearing_n",
+    "latency_s", "latency_ci95", "obstacle_mean",
+)
+
+
+def scene_from_ask_id(ask_id):
+    """Return the scene id behind a shot or additional-object ask id."""
+    value = re.sub(r"__additional_\d+$", "", str(ask_id or "").strip())
+    return re.sub(r"_shot_\d+$", "", value) or "unknown"
+
+
+def object_instance_from_ask_id(ask_id):
+    match = re.search(r"__additional_(\d+)$", str(ask_id or ""))
+    return "additional_%02d" % int(match.group(1)) if match else "primary"
+
+
+def annotate_rows(rows, config):
+    """Attach scene/object/config keys used by the drill-down tables."""
+    for row in rows:
+        row["scene"] = scene_from_ask_id(row.get("ask_id"))
+        row["object"] = (row.get("target") or "unknown").strip()
+        row["object_instance"] = object_instance_from_ask_id(
+            row.get("ask_id"))
+        for key in ("run_key", "pipeline", "detector", "depth", "model"):
+            row[key] = config.get(key, "")
+        row["config"] = config.get("short", "")
+    return rows
+
+
+def metrics_for_rows(rows):
+    """Compute the comparison metrics for an arbitrary slice of trial rows."""
+    columns = {
+        "score": [
+            as_float(row.get("overall_score"))
+            if str(row.get("overall_score") or "").strip()
+            else as_float(row.get("score"))
+            for row in rows],
+        "detection_score": [as_float(row.get("score")) for row in rows],
+        "resource_efficiency": [
+            as_float(row.get("resource_efficiency")) for row in rows],
+        "latency": [as_float(row.get("latency_s")) for row in rows],
+        "visible": [as_rate(row.get("visible_correct")) for row in rows],
+        "distance_ok": [
+            as_rate(row.get("distance_within_tolerance")) for row in rows],
+        "distance_error": [
+            as_float(row.get("distance_error_m")) for row in rows],
+        "bearing_ok": [
+            as_rate(row.get("bearing_within_tolerance")) for row in rows],
+        "bearing_error": [
+            as_float(row.get("bearing_error_deg")) for row in rows],
+        "obstacle": [as_rate(row.get("obstacle_correct")) for row in rows],
+    }
+    result = {
+        "rows": len(rows),
+        "shots": len({row.get("ask_id") for row in rows}),
+        "errors": sum(1 for row in rows
+                      if str(row.get("error") or "").strip()),
+    }
+    computed = {name: stats(values) for name, values in columns.items()}
+    for name, stat in computed.items():
+        result["%s_mean" % name] = stat["mean"]
+        result["%s_ci95" % name] = stat["ci95"]
+    result["distance_mae_m"] = computed["distance_error"]["mean"]
+    result["distance_mae_ci95"] = computed["distance_error"]["ci95"]
+    result["distance_rmse_m"] = computed["distance_error"]["rmse"]
+    result["distance_n"] = computed["distance_error"]["n"]
+    result["bearing_mae_deg"] = computed["bearing_error"]["mean"]
+    result["bearing_mae_ci95"] = computed["bearing_error"]["ci95"]
+    result["bearing_rmse_deg"] = computed["bearing_error"]["rmse"]
+    result["bearing_n"] = computed["bearing_error"]["n"]
+    result["latency_s"] = computed["latency"]["mean"]
+    return result
+
+
+def group_records(rows, group_fields, context_fields=()):
+    """Aggregate trial rows by ``group_fields`` into statistic records."""
+    groups = {}
+    for row in rows:
+        key = tuple(str(row.get(field) or "") for field in group_fields)
+        groups.setdefault(key, []).append(row)
+    records = []
+    for key, group in groups.items():
+        record = dict(zip(group_fields, key))
+        for field in context_fields:
+            if field not in record:
+                record[field] = group[0].get(field, "")
+        record.update(metrics_for_rows(group))
+        records.append(record)
+    return records
+
+
+def write_records_csv(path, records, leading_fields):
+    fields = list(leading_fields) + [
+        name for name in METRIC_FIELDS
+        if any(name in record for record in records)]
+    with open(path, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        for record in records:
+            row = {}
+            for field in fields:
+                value = record.get(field)
+                row[field] = ("%.6f" % value) if isinstance(value, float) else value
+            writer.writerow(row)
+
+
+def write_records_json(path, records):
+    with open(path, "w") as handle:
+        json.dump(records, handle, indent=2)
+
+
+def mean_of(config, key):
+    return config[key]["mean"] if config[key]["mean"] is not None else 0.0
+
+
+def value_text(value, digits=3, percent=False):
+    if value is None:
+        return "n/a"
+    if percent:
+        return "%.1f%%" % (100.0 * value)
+    return "%.*f" % (digits, value)
+
+
+def _detector_legend(ax):
+    handles = [Patch(facecolor=DETECTOR_COLORS[detector],
+                     label=DETECTOR_LABELS[detector])
+               for detector in DETECTORS]
+    ax.legend(handles=handles, loc="lower center",
+              bbox_to_anchor=(0.5, 1.01), ncol=3, frameon=False, fontsize=9)
+
+
+def _decorate(fig, ax, title, subtitle, xlabel):
+    fig.suptitle(title, fontsize=17, fontweight="bold", y=0.985)
+    fig.text(0.055, 0.950, subtitle, fontsize=9, color="#777777",
+             ha="left", va="top")
+    ax.set_xlabel(xlabel, fontsize=10)
+    for side in ("top", "right", "left"):
+        ax.spines[side].set_visible(False)
+    ax.tick_params(axis="y", length=0)
+
+
+def plot_hbar(path, configs, key, title, xlabel, subtitle, fmt=None,
+              higher_better=True):
+    items = [config for config in configs if config[key]["mean"] is not None]
+    items.sort(key=lambda cfg: mean_of(cfg, key), reverse=higher_better)
+    if fmt is None:
+        fmt = lambda value: value_text(value)
+
+    fig, ax = plt.subplots(figsize=(14, max(4.6, 0.52 * len(items) + 2.4)))
+    fig.subplots_adjust(left=0.34, right=0.94, top=0.87, bottom=0.10)
+    _decorate(fig, ax, title, subtitle, xlabel)
+
+    y = list(range(len(items)))
+    means = [mean_of(config, key) for config in items]
+    errors = [config[key]["ci95"] for config in items]
+    colors = [DETECTOR_COLORS.get(config["detector"], "#666666")
+              for config in items]
+    ax.barh(y, means, xerr=errors, color=colors, height=0.68,
+            error_kw={"ecolor": "#222222", "capsize": 3, "linewidth": 1.0},
+            alpha=0.92)
+    ax.set_yticks(y)
+    ax.set_yticklabels(["%s\n%s" % (cfg["short"], cfg["detail"])
+                        for cfg in items], fontsize=9)
+    ax.invert_yaxis()
+    upper = max([mean + error for mean, error in zip(means, errors)] + [0.0])
+    ax.set_xlim(0, upper * 1.10 if upper > 0 else 1.0)
+    ax.xaxis.set_major_formatter(
+        plt.FuncFormatter(lambda value, _: fmt(value)))
+    for index, mean in enumerate(means):
+        ax.text(min(mean + errors[index] + upper * 0.015, ax.get_xlim()[1]),
+                index, fmt(mean), va="center", ha="left", fontsize=9)
+    _detector_legend(ax)
+    fig.savefig(path, dpi=200)
+    plt.close(fig)
+
+
+def plot_grouped_bars(path, configs, subtitle):
+    items = sorted(configs, key=lambda cfg: mean_of(cfg, "score"),
+                   reverse=True)
+    fig, ax = plt.subplots(figsize=(14, max(4.6, 0.55 * len(items) + 2.4)))
+    fig.subplots_adjust(left=0.34, right=0.94, top=0.88, bottom=0.10)
+    _decorate(fig, ax, "Within-tolerance rate by configuration", subtitle,
+              "share of applicable rows within configured tolerance")
+
+    y = list(range(len(items)))
+    distance = [mean_of(cfg, "distance_ok") for cfg in items]
+    bearing = [mean_of(cfg, "bearing_ok") for cfg in items]
+    ax.barh([index + 0.20 for index in y], distance, height=0.38,
+            color="#1f77b4", label="distance ≤ tolerance")
+    ax.barh([index - 0.20 for index in y], bearing, height=0.38,
+            color="#2ca02c", label="bearing ≤ tolerance")
+    ax.set_yticks(y)
+    ax.set_yticklabels(["%s\n%s" % (cfg["short"], cfg["detail"])
+                        for cfg in items], fontsize=9)
+    ax.invert_yaxis()
+    ax.set_xlim(0, 1.10)
+    ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda value, _: "%.0f%%" % (100 * value)))
+    for index, (left, right) in enumerate(zip(distance, bearing)):
+        ax.text(min(left + 0.01, 1.08), index + 0.20, "%.1f%%" % (100 * left),
+                va="center", fontsize=8)
+        ax.text(min(right + 0.01, 1.08), index - 0.20, "%.1f%%" % (100 * right),
+                va="center", fontsize=8)
+    ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=2,
+              frameon=False, fontsize=10)
+    fig.savefig(path, dpi=200)
+    plt.close(fig)
+
+
+def plot_scatter(path, configs, subtitle):
+    fig, ax = plt.subplots(figsize=(14, 8))
+    fig.subplots_adjust(left=0.08, right=0.72, top=0.86, bottom=0.12)
+    _decorate(fig, ax, "Accuracy versus latency", subtitle,
+              "mean latency per scored object (s)")
+    ax.set_ylabel("mean overall score")
+    scores = [mean_of(cfg, "score") for cfg in configs]
+    lower = max(0.0, min(scores) - 0.035) if scores else 0.0
+    upper = min(1.0, max(scores) + 0.035) if scores else 1.0
+    ax.set_ylim(lower, upper)
+    ax.yaxis.set_major_locator(MaxNLocator(nbins=7))
+    max_latency = max([mean_of(cfg, "latency") for cfg in configs] + [1.0])
+    ax.set_xlim(0, max_latency * 1.15)
+    ax.yaxis.set_major_formatter(
+        plt.FuncFormatter(lambda value, _: "%.0f%%" % (100 * value)))
+
+    # Number the points instead of labelling them in place; the matching
+    # numbered legend avoids overlapping text when configurations cluster.
+    ordered = sorted(configs, key=lambda cfg: mean_of(cfg, "score"),
+                     reverse=True)
+    handles = []
+    for number, config in enumerate(ordered, start=1):
+        x = mean_of(config, "latency")
+        y = mean_of(config, "score")
+        color = DETECTOR_COLORS.get(config["detector"], "#666666")
+        marker = "s" if config["pipeline"] == "triangulation" else "o"
+        ax.scatter([x], [y], s=280, marker=marker, color=color,
+                   edgecolors="#222222", linewidths=1.0, zorder=3)
+        label = ax.annotate(str(number), (x, y), ha="center", va="center",
+                            fontsize=8, fontweight="bold", color="white",
+                            zorder=4)
+        label.set_path_effects([pe.withStroke(linewidth=2,
+                                              foreground="#222222")])
+        handles.append(Line2D([0], [0], marker=marker, color="none",
+                              markerfacecolor=color, markeredgecolor="#222222",
+                              markersize=7,
+                              label="%2d. %s" % (number, config["short"])))
+    ax.legend(handles=handles, title="Configurations (numbered)",
+              loc="center left", bbox_to_anchor=(1.01, 0.5),
+              frameon=False, fontsize=8, title_fontsize=9,
+              handletextpad=0.6, borderaxespad=0.0)
+    fig.text(0.74, 0.08, "Square = triangulation · circle = stereo-net",
+             fontsize=8, color="#777777", ha="left")
+    fig.savefig(path, dpi=200)
+    plt.close(fig)
+
+
+def plot_stereo_heatmaps(path, configs, subtitle):
+    lookup = {}
+    for config in configs:
+        if config["pipeline"] == "stereo-net" and config["depth"]:
+            lookup[(config["detector"], config["depth"])] = config
+    panels = (
+        ("mean score", "score", True, lambda v: value_text(v, 3)),
+        ("visible accuracy", "visible", True,
+         lambda v: value_text(v, 3, percent=True)),
+        ("distance MAE (m; lower is better)", "distance_error", False,
+         lambda v: value_text(v, 3)),
+        ("distance RMSE (m; lower is better)", "distance_rmse", False,
+         lambda v: value_text(v, 3)),
+        ("bearing MAE (deg; lower is better)", "bearing_error", False,
+         lambda v: value_text(v, 2)),
+        ("bearing RMSE (deg; lower is better)", "bearing_rmse", False,
+         lambda v: value_text(v, 2)),
+    )
+    fig, axes = plt.subplots(
+        len(panels), 1, figsize=(12, max(14, 2.8 * len(panels) + 1.2)))
+    fig.subplots_adjust(left=0.16, right=0.95, top=0.90, bottom=0.07,
+                        hspace=0.55)
+    fig.suptitle("Stereo-net detector × depth matrix", fontsize=17,
+                 fontweight="bold", y=0.985)
+    fig.text(0.055, 0.950, subtitle, fontsize=9, color="#777777",
+             ha="left", va="top")
+
+    for ax, (title, key, higher_better, fmt) in zip(axes, panels):
+        grid = []
+        for detector in DETECTORS:
+            row = []
+            for depth in DEPTHS:
+                config = lookup.get((detector, depth))
+                value = config[key]["mean"] if config else None
+                row.append(value if value is not None else float("nan"))
+            grid.append(row)
+        valid = [value for row in grid for value in row
+                 if math.isfinite(value)]
+        low, high = (min(valid), max(valid)) if valid else (0.0, 1.0)
+        cmap_name = "RdYlGn" if higher_better else "RdYlGn_r"
+        colormap = plt.get_cmap(cmap_name).copy()
+        colormap.set_bad("#eeeeee")
+        image = ax.imshow(grid, cmap=colormap, vmin=low, vmax=high,
+                          aspect="auto", interpolation="nearest")
+        ax.set_xticks(range(len(DEPTHS)))
+        ax.set_xticklabels([DEPTH_LABELS[depth] for depth in DEPTHS])
+        ax.set_yticks(range(len(DETECTORS)))
+        ax.set_yticklabels([DETECTOR_LABELS[detector]
+                            for detector in DETECTORS])
+        ax.set_title(title, loc="left")
+        ax.tick_params(length=0)
+        for row_index, row in enumerate(grid):
+            for col_index, value in enumerate(row):
+                text = fmt(value) if math.isfinite(value) else "n/a"
+                ax.text(col_index, row_index, text, ha="center", va="center",
+                        fontsize=11, color="#111111")
+        colorbar = fig.colorbar(image, ax=ax, fraction=0.025, pad=0.015)
+        colorbar.ax.tick_params(labelsize=8)
+    fig.text(0.16, 0.035,
+             "Triangulation has no depth axis and is compared in the bar charts.",
+             fontsize=9, color="#777777")
+    fig.savefig(path, dpi=200)
+    plt.close(fig)
+
+
+def _tiny_config(label):
+    replacements = (
+        (" · ", " "), (" + ", "/"), ("Grounding DINO", "GDINO"),
+        ("YOLO-World", "YW"), ("YOLOE-26", "YE26"),
+        ("FastFoundation", "FF"), ("LiteAnyStereo", "LAS"),
+        ("RT-IGEVPP", "RT"),
+    )
+    text = str(label)
+    for old, new in replacements:
+        text = text.replace(old, new)
+    return text
+
+
+def plot_object_heatmaps(path, object_records, object_summary, configs,
+                         subtitle):
+    objects = [record["object"] for record in sorted(
+        object_summary, key=lambda rec: rec.get("score_mean") or 0.0,
+        reverse=True)]
+    config_names = [config["short"] for config in configs]
+    lookup = {(record["object"], record["config"]): record
+              for record in object_records}
+    panels = (
+        ("mean score", "score_mean", lambda value: value_text(value, 3)),
+        ("visibility accuracy", "visible_mean",
+         lambda value: value_text(value, 3, percent=True)),
+    )
+    fig, axes = plt.subplots(
+        len(panels), 1, figsize=(18, 0.85 * len(objects) + 3.2))
+    fig.subplots_adjust(left=0.20, right=0.94, top=0.88, bottom=0.10,
+                        hspace=0.55)
+    fig.suptitle("Per-object statistics by configuration", fontsize=17,
+                 fontweight="bold", y=0.985)
+    fig.text(0.055, 0.950, subtitle, fontsize=9, color="#777777",
+             ha="left", va="top")
+    for ax, (title, key, fmt) in zip(axes, panels):
+        grid = []
+        for obj in objects:
+            row = []
+            for cfg in config_names:
+                value = (lookup.get((obj, cfg)) or {}).get(key)
+                row.append(value if value is not None else float("nan"))
+            grid.append(row)
+        valid = [value for row in grid for value in row
+                 if math.isfinite(value)]
+        low, high = (min(valid), max(valid)) if valid else (0.0, 1.0)
+        image = ax.imshow(grid, cmap="RdYlGn", vmin=low, vmax=high,
+                          aspect="auto", interpolation="nearest")
+        ax.set_xticks(range(len(config_names)))
+        ax.set_xticklabels([_tiny_config(cfg) for cfg in config_names],
+                           rotation=45, ha="right", fontsize=9)
+        ax.set_yticks(range(len(objects)))
+        ax.set_yticklabels(objects, fontsize=10)
+        ax.set_title(title, loc="left")
+        ax.tick_params(length=0)
+        for row_index, row in enumerate(grid):
+            for col_index, value in enumerate(row):
+                text = fmt(value) if math.isfinite(value) else "n/a"
+                ax.text(col_index, row_index, text, ha="center", va="center",
+                        fontsize=9, color="#111111")
+        colorbar = fig.colorbar(image, ax=ax, fraction=0.02, pad=0.015)
+        colorbar.ax.tick_params(labelsize=8)
+    fig.savefig(path, dpi=200)
+    plt.close(fig)
+
+
+def plot_scene_heatmap(path, scene_records, scene_summary, configs, subtitle):
+    scenes = [record["scene"] for record in sorted(
+        scene_summary, key=lambda rec: rec.get("score_mean") or 0.0)]
+    config_names = [config["short"] for config in configs]
+    lookup = {(record["scene"], record["config"]): record
+              for record in scene_records}
+    grid = []
+    for scene in scenes:
+        row = []
+        for cfg in config_names:
+            value = (lookup.get((scene, cfg)) or {}).get("score_mean")
+            row.append(value if value is not None else float("nan"))
+        grid.append(row)
+    valid = [value for row in grid for value in row if math.isfinite(value)]
+    low, high = (min(valid), max(valid)) if valid else (0.0, 1.0)
+    fig, ax = plt.subplots(figsize=(18, max(8, 0.22 * len(scenes) + 2.5)))
+    fig.subplots_adjust(left=0.28, right=0.94, top=0.88, bottom=0.16)
+    fig.suptitle("Mean score by scene and configuration (hardest first)",
+                 fontsize=17, fontweight="bold", y=0.985)
+    fig.text(0.055, 0.950, subtitle, fontsize=9, color="#777777",
+             ha="left", va="top")
+    image = ax.imshow(grid, cmap="RdYlGn", vmin=low, vmax=high,
+                      aspect="auto", interpolation="nearest")
+    ax.set_xticks(range(len(config_names)))
+    ax.set_xticklabels([_tiny_config(cfg) for cfg in config_names],
+                       rotation=60, ha="right", fontsize=8)
+    ax.set_yticks(range(len(scenes)))
+    ax.set_yticklabels(scenes, fontsize=7)
+    ax.tick_params(length=0)
+    colorbar = fig.colorbar(image, ax=ax, fraction=0.02, pad=0.015)
+    colorbar.ax.set_label("mean score")
+    colorbar.ax.tick_params(labelsize=8)
+    fig.savefig(path, dpi=200)
+    plt.close(fig)
+
+
+def plot_scene_difficulty(path, scene_summary, subtitle):
+    records = sorted(scene_summary,
+                     key=lambda rec: rec.get("score_mean") or 0.0)
+    fig, ax = plt.subplots(figsize=(14, max(6, 0.20 * len(records) + 2.4)))
+    fig.subplots_adjust(left=0.30, right=0.94, top=0.88, bottom=0.10)
+    _decorate(fig, ax, "Scene difficulty across all configurations", subtitle,
+              "mean score over all configurations")
+    names = [record["scene"] for record in records]
+    scores = [record.get("score_mean") or 0.0 for record in records]
+    y = list(range(len(records)))
+    ax.barh(y, scores, height=0.70, color="#4c78a8")
+    ax.set_yticks(y)
+    ax.set_yticklabels(names, fontsize=7)
+    ax.invert_yaxis()
+    ax.set_xlim(0, 1.0)
+    for index, score in enumerate(scores):
+        ax.text(min(score + 0.01, 0.99), index, "%.3f" % score,
+                va="center", fontsize=7)
+    fig.savefig(path, dpi=200)
+    plt.close(fig)
+
+
+def write_metrics_table(path, configs):
+    fields = (
+        "run_key", "pipeline", "detector", "depth", "model", "rows", "errors",
+        "score_mean", "score_ci95",
+        "detection_score_mean", "detection_score_ci95",
+        "resource_efficiency_mean", "resource_efficiency_ci95",
+        *RESOURCE_CSV_FIELDS,
+        "visible_mean", "visible_ci95",
+        "distance_ok_mean", "distance_mae_m", "distance_mae_ci95",
+        "distance_rmse_m", "distance_n", "bearing_ok_mean", "bearing_mae_deg",
+        "bearing_mae_ci95", "bearing_rmse_deg", "bearing_n",
+        "latency_s", "latency_ci95",
+        "obstacle_mean", "trials_csv", "summary_json",
+    )
+    with open(path, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        for config in configs:
+            writer.writerow({
+                "run_key": config["run_key"],
+                "pipeline": config["pipeline"],
+                "detector": config["detector"],
+                "depth": config["depth"] or "",
+                "model": config["model"],
+                "rows": config["rows"],
+                "errors": config["errors"],
+                "score_mean": "%.6f" % mean_of(config, "score"),
+                "score_ci95": "%.6f" % config["score"]["ci95"],
+                "detection_score_mean": "%.6f" % mean_of(
+                    config, "detection_score"),
+                "detection_score_ci95": "%.6f" % config[
+                    "detection_score"]["ci95"],
+                "resource_efficiency_mean": (
+                    "" if config["resource_efficiency"]["mean"] is None
+                    else "%.6f" % config["resource_efficiency"]["mean"]),
+                "resource_efficiency_ci95": (
+                    "" if config["resource_efficiency"]["mean"] is None
+                    else "%.6f" % config["resource_efficiency"]["ci95"]),
+                **{
+                    field: (
+                        "" if config[field]["mean"] is None
+                        else "%.6f" % config[field]["mean"])
+                    for field in RESOURCE_CSV_FIELDS
+                },
+                "visible_mean": "%.6f" % mean_of(config, "visible"),
+                "visible_ci95": "%.6f" % config["visible"]["ci95"],
+                "distance_ok_mean": "%.6f" % mean_of(config, "distance_ok"),
+                "distance_mae_m": "%.6f" % mean_of(config, "distance_error"),
+                "distance_mae_ci95": "%.6f" % config["distance_error"]["ci95"],
+                "distance_rmse_m": "%.6f" % mean_of(config, "distance_rmse"),
+                "distance_n": config["distance_error"]["n"],
+                "bearing_ok_mean": "%.6f" % mean_of(config, "bearing_ok"),
+                "bearing_mae_deg": "%.6f" % mean_of(config, "bearing_error"),
+                "bearing_mae_ci95": "%.6f" % config["bearing_error"]["ci95"],
+                "bearing_rmse_deg": "%.6f" % mean_of(config, "bearing_rmse"),
+                "bearing_n": config["bearing_error"]["n"],
+                "latency_s": "%.6f" % mean_of(config, "latency"),
+                "latency_ci95": "%.6f" % config["latency"]["ci95"],
+                "obstacle_mean": "%.6f" % mean_of(config, "obstacle"),
+                "trials_csv": config["trials_csv"],
+                "summary_json": config["summary_json"],
+            })
+
+
+def write_report(path, configs, combined, images, subtitle, drilldown=None):
+    best = {
+        "score": max(configs, key=lambda cfg: mean_of(cfg, "score")),
+        "detection": max(configs, key=lambda cfg: mean_of(
+            cfg, "detection_score")),
+        "resource": max(
+            [cfg for cfg in configs
+             if cfg["resource_efficiency"]["mean"] is not None],
+            key=lambda cfg: mean_of(cfg, "resource_efficiency"), default=None),
+        "visible": max(configs, key=lambda cfg: mean_of(cfg, "visible")),
+        "distance": min(
+            [cfg for cfg in configs if cfg["distance_error"]["mean"] is not None],
+            key=lambda cfg: cfg["distance_error"]["mean"]),
+        "bearing": min(
+            [cfg for cfg in configs if cfg["bearing_error"]["mean"] is not None],
+            key=lambda cfg: cfg["bearing_error"]["mean"]),
+        "distance_rmse": min(
+            [cfg for cfg in configs if mean_of(cfg, "distance_rmse") > 0],
+            key=lambda cfg: mean_of(cfg, "distance_rmse")),
+        "bearing_rmse": min(
+            [cfg for cfg in configs if mean_of(cfg, "bearing_rmse") > 0],
+            key=lambda cfg: mean_of(cfg, "bearing_rmse")),
+        "latency": min(configs, key=lambda cfg: mean_of(cfg, "latency")),
+    }
+    lines = [
+        "# Vision pipeline configuration comparison",
+        "",
+        subtitle,
+        "",
+        "Generated from `vision_eval_all_summary.json` and the per-run trial CSVs. "
+        "Plots are rendered with matplotlib.",
+        "Each configuration scored the same %d shots in the same shuffled order."
+        % int(combined.get("shots") or 0),
+        "",
+        "## Headline results",
+        "",
+        "- Best mean overall score (65%% accuracy + 35%% efficiency): **%s** (%.3f)" % (
+            best["score"]["short"], mean_of(best["score"], "score")),
+        "- Best detection-only score: **%s** (%.3f)" % (
+            best["detection"]["short"],
+            mean_of(best["detection"], "detection_score")),
+    ]
+    if best["resource"]:
+        lines.append("- Best resource efficiency: **%s** (%.3f)" % (
+            best["resource"]["short"],
+            mean_of(best["resource"], "resource_efficiency")))
+    lines.extend([
+        "- Best target-visibility accuracy: **%s** (%.1f%%)" % (
+            best["visible"]["short"], 100 * mean_of(best["visible"], "visible")),
+        "- Lowest distance MAE: **%s** (%.3f m)" % (
+            best["distance"]["short"],
+            best["distance"]["distance_error"]["mean"]),
+        "- Lowest distance RMSE: **%s** (%.3f m)" % (
+            best["distance_rmse"]["short"],
+            mean_of(best["distance_rmse"], "distance_rmse")),
+        "- Lowest bearing MAE: **%s** (%.2f°)" % (
+            best["bearing"]["short"],
+            best["bearing"]["bearing_error"]["mean"]),
+        "- Lowest bearing RMSE: **%s** (%.2f°)" % (
+            best["bearing_rmse"]["short"],
+            mean_of(best["bearing_rmse"], "bearing_rmse")),
+        "- Fastest mean latency: **%s** (%.3f s)" % (
+            best["latency"]["short"], mean_of(best["latency"], "latency")),
+        "",
+        "## Plots",
+        "",
+    ])
+    for name, filename in images:
+        lines.append("- [%s](%s)" % (name, filename))
+    lines.extend([
+        "",
+        "The accuracy-versus-latency plot uses numbered markers with a matching "
+        "numbered legend so clustered configurations do not produce overlapping labels. "
+        "Its y-axis is zoomed to the observed score range.",
+    ])
+    drilldown = drilldown or {}
+    if drilldown:
+        lines.extend([
+            "",
+            "## Scene and object drill-down",
+            "",
+            "- [Per-object × configuration](per_object_metrics.csv) · "
+            "[JSON](per_object_metrics.json)",
+            "- [Per-scene × configuration](per_scene_metrics.csv) · "
+            "[JSON](per_scene_metrics.json)",
+            "- [Per-scene × object × configuration](per_scene_object_metrics.csv) · "
+            "[JSON](per_scene_object_metrics.json)",
+            "- [Object summary across configurations](per_object_summary.csv)",
+            "- [Scene summary across configurations](per_scene_summary.csv)",
+            "",
+            "### Per-object summary (all configurations)",
+            "",
+            "| Object | Shots | Score | Visibility | Distance MAE | Distance RMSE | Bearing MAE | Bearing RMSE |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for record in sorted(drilldown["object_summary"],
+                             key=lambda rec: rec.get("score_mean") or 0.0,
+                             reverse=True):
+            lines.append("| %s | %d | %.3f | %.1f%% | %.3f m | %.3f m | %.2f° | %.2f° |" % (
+                record["object"], record["shots"],
+                record.get("score_mean") or 0.0,
+                100 * (record.get("visible_mean") or 0.0),
+                record.get("distance_mae_m") or 0.0,
+                record.get("distance_rmse_m") or 0.0,
+                record.get("bearing_mae_deg") or 0.0,
+                record.get("bearing_rmse_deg") or 0.0))
+        scenes = sorted(drilldown["scene_summary"],
+                        key=lambda rec: rec.get("score_mean") or 0.0)
+        lines.extend(["", "### Hardest and easiest scenes", ""])
+        for label, subset in (("Hardest", scenes[:5]),
+                              ("Easiest", list(reversed(scenes[-5:])))):
+            lines.append("- %s scenes:" % label)
+            for record in subset:
+                lines.append("  - `%s`: score %.3f, visibility %.1f%%, %d shots" % (
+                    record["scene"], record.get("score_mean") or 0.0,
+                    100 * (record.get("visible_mean") or 0.0),
+                    record["shots"]))
+    lines.extend([
+        "",
+        "## All configurations",
+        "",
+        "| Configuration | Overall | Detection | Efficiency | Visibility | Distance MAE | Distance RMSE | Within distance | Bearing MAE | Bearing RMSE | Within bearing | Latency | Rows |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for config in sorted(configs, key=lambda cfg: mean_of(cfg, "score"),
+                         reverse=True):
+        efficiency = config["resource_efficiency"]["mean"]
+        lines.append("| %s (`%s`) | %.3f ± %.3f | %.3f | %s | %.1f%% | %.3f m | %.3f m | %.1f%% | %.2f° | %.2f° | %.1f%% | %.3f s | %d |" % (
+            config["short"], config["run_key"],
+            mean_of(config, "score"), config["score"]["ci95"],
+            mean_of(config, "detection_score"),
+            "n/a" if efficiency is None else "%.3f" % efficiency,
+            100 * mean_of(config, "visible"),
+            config["distance_error"]["mean"] or 0.0,
+            mean_of(config, "distance_rmse"),
+            100 * mean_of(config, "distance_ok"),
+            config["bearing_error"]["mean"] or 0.0,
+            mean_of(config, "bearing_rmse"),
+            100 * mean_of(config, "bearing_ok"),
+            mean_of(config, "latency"), config["rows"]))
+    lines.extend([
+        "",
+        "Overall score is `0.65 × detection score + 0.35 × resource efficiency`; "
+        "efficiency is normalized across the evaluated configurations, with lower "
+        "CPU/RAM/GPU usage scoring higher. It falls back to detection score when "
+        "resource metrics are unavailable.",
+        "Distance and bearing errors exclude rows with blank metric cells. "
+        "RMSE is the square root of the mean squared error over those same rows.",
+        "Confidence intervals use a normal approximation (1.96 × SEM).",
+        "",
+    ])
+    with open(path, "w") as handle:
+        handle.write("\n".join(lines))
+
+
+def main(argv=None):
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--captures-dir",
+        default=os.path.join(repo_root, "data", "vision", "captures"),
+        help="directory containing vision_eval_* outputs")
+    parser.add_argument(
+        "--output-dir", default=None,
+        help="plot output directory (default: <captures-dir>/vision_eval_plots)")
+    args = parser.parse_args(argv)
+
+    captures_dir = os.path.abspath(os.path.expanduser(args.captures_dir))
+    output_dir = os.path.abspath(os.path.expanduser(
+        args.output_dir or os.path.join(captures_dir, "vision_eval_plots")))
+    combined_path = os.path.join(captures_dir, "vision_eval_all_summary.json")
+    with open(combined_path) as handle:
+        combined = json.load(handle)
+    run_keys = combined.get("run_keys") or []
+    if not run_keys:
+        raise SystemExit("No run_keys in %s" % combined_path)
+    os.makedirs(output_dir, exist_ok=True)
+
+    run_rows = {}
+    for run_key in run_keys:
+        run_rows[run_key] = read_trials(os.path.join(
+            captures_dir, "vision_eval_%s_trials.csv" % run_key))
+    configs = []
+    for run_key in run_keys:
+        config = read_config(captures_dir, run_key, rows=run_rows[run_key])
+        annotate_rows(run_rows[run_key], config)
+        configs.append(config)
+    all_rows = [row for rows in run_rows.values() for row in rows]
+
+    context_fields = ("run_key", "config", "pipeline", "detector", "depth",
+                      "model")
+    object_metrics = group_records(
+        all_rows, ("object", "config"), context_fields)
+    scene_metrics = group_records(
+        all_rows, ("scene", "config"), context_fields)
+    scene_object_metrics = group_records(
+        all_rows, ("scene", "object", "object_instance", "config"),
+        context_fields)
+    object_summary = group_records(all_rows, ("object",))
+    scene_summary = group_records(all_rows, ("scene",))
+    drilldown = {
+        "object_metrics": object_metrics,
+        "scene_metrics": scene_metrics,
+        "scene_object_metrics": scene_object_metrics,
+        "object_summary": object_summary,
+        "scene_summary": scene_summary,
+    }
+
+    subtitle = "captures: %s · seed %s · %d shots · %d rows/config · created %s" % (
+        os.path.basename(captures_dir.rstrip(os.sep)),
+        combined.get("shuffle_seed", "?"),
+        combined.get("shots", 0),
+        configs[0]["rows"],
+        combined.get("created_at", "?"))
+
+    images = [
+        ("Mean overall score", "mean_score.png"),
+        ("Detection-only score", "detection_score.png"),
+        ("Resource efficiency", "resource_efficiency.png"),
+        ("Target-visibility accuracy", "visible_accuracy.png"),
+        ("Distance MAE", "distance_mae.png"),
+        ("Distance RMSE", "distance_rmse.png"),
+        ("Bearing MAE", "bearing_mae.png"),
+        ("Bearing RMSE", "bearing_rmse.png"),
+        ("Mean latency", "latency.png"),
+        ("Within-tolerance rates", "tolerance_rates.png"),
+        ("Accuracy versus latency", "accuracy_vs_latency.png"),
+        ("Stereo-net detector × depth matrix", "stereo_net_heatmaps.png"),
+        ("Per-object statistics by configuration", "per_object_heatmaps.png"),
+        ("Per-scene score heatmap", "per_scene_score_heatmap.png"),
+        ("Scene difficulty across configurations", "scene_difficulty.png"),
+    ]
+    plot_hbar(os.path.join(output_dir, "mean_score.png"), configs, "score",
+              "Mean overall score by configuration", "score (0–1)", subtitle,
+              fmt=lambda value: value_text(value, 3), higher_better=True)
+    plot_hbar(os.path.join(output_dir, "detection_score.png"), configs,
+              "detection_score", "Detection-only score by configuration",
+              "mean score before resource weighting", subtitle,
+              fmt=lambda value: value_text(value, 3), higher_better=True)
+    plot_hbar(os.path.join(output_dir, "resource_efficiency.png"), configs,
+              "resource_efficiency", "Resource efficiency by configuration",
+              "1.0 = lowest CPU/RAM/GPU usage in the matrix", subtitle,
+              fmt=lambda value: value_text(value, 3), higher_better=True)
+    plot_hbar(os.path.join(output_dir, "visible_accuracy.png"), configs,
+              "visible", "Target-visibility accuracy by configuration",
+              "share of rows with correct visibility", subtitle,
+              fmt=lambda value: value_text(value, 3, percent=True),
+              higher_better=True)
+    plot_hbar(os.path.join(output_dir, "distance_mae.png"), configs,
+              "distance_error", "Distance MAE by configuration",
+              "mean absolute distance error (m); lower is better", subtitle,
+              fmt=lambda value: value_text(value, 3), higher_better=False)
+    plot_hbar(os.path.join(output_dir, "distance_rmse.png"), configs,
+              "distance_rmse", "Distance RMSE by configuration",
+              "root mean squared distance error (m); lower is better", subtitle,
+              fmt=lambda value: value_text(value, 3), higher_better=False)
+    plot_hbar(os.path.join(output_dir, "bearing_mae.png"), configs,
+              "bearing_error", "Bearing MAE by configuration",
+              "mean absolute bearing error (degrees); lower is better",
+              subtitle, fmt=lambda value: value_text(value, 2),
+              higher_better=False)
+    plot_hbar(os.path.join(output_dir, "bearing_rmse.png"), configs,
+              "bearing_rmse", "Bearing RMSE by configuration",
+              "root mean squared bearing error (degrees); lower is better",
+              subtitle, fmt=lambda value: value_text(value, 2),
+              higher_better=False)
+    plot_hbar(os.path.join(output_dir, "latency.png"), configs, "latency",
+              "Mean latency by configuration", "seconds per scored object",
+              subtitle, fmt=lambda value: value_text(value, 3),
+              higher_better=False)
+    plot_grouped_bars(os.path.join(output_dir, "tolerance_rates.png"),
+                      configs, subtitle)
+    plot_scatter(os.path.join(output_dir, "accuracy_vs_latency.png"),
+                 configs, subtitle)
+    plot_stereo_heatmaps(os.path.join(output_dir, "stereo_net_heatmaps.png"),
+                         configs, subtitle)
+    plot_object_heatmaps(os.path.join(output_dir, "per_object_heatmaps.png"),
+                         object_metrics, object_summary, configs, subtitle)
+    plot_scene_heatmap(os.path.join(output_dir, "per_scene_score_heatmap.png"),
+                       scene_metrics, scene_summary, configs, subtitle)
+    plot_scene_difficulty(os.path.join(output_dir, "scene_difficulty.png"),
+                          scene_summary, subtitle)
+
+    metrics_csv = "config_metrics.csv"
+    write_metrics_table(os.path.join(output_dir, metrics_csv), configs)
+    with open(os.path.join(output_dir, "config_metrics.json"), "w") as handle:
+        json.dump({"generated_at": datetime.now().isoformat(timespec="seconds"),
+                   "combined_summary": combined_path,
+                   "subtitle": subtitle,
+                   "configs": configs}, handle, indent=2)
+    drilldown_outputs = (
+        ("per_object_metrics", object_metrics,
+         ("object", "config", "run_key", "pipeline", "detector", "depth")),
+        ("per_scene_metrics", scene_metrics,
+         ("scene", "config", "run_key", "pipeline", "detector", "depth")),
+        ("per_scene_object_metrics", scene_object_metrics,
+         ("scene", "object", "object_instance", "config", "run_key",
+          "pipeline", "detector", "depth")),
+        ("per_object_summary", object_summary, ("object",)),
+        ("per_scene_summary", scene_summary, ("scene",)),
+    )
+    for name, records, leading in drilldown_outputs:
+        write_records_csv(os.path.join(output_dir, "%s.csv" % name),
+                          records, leading)
+        write_records_json(os.path.join(output_dir, "%s.json" % name), records)
+
+    write_report(os.path.join(output_dir, "README.md"), configs, combined,
+                 images, subtitle, drilldown=drilldown)
+
+    print("Wrote %d matplotlib plots and metrics for %d configurations to %s"
+          % (len(images), len(configs), output_dir))
+    for _, filename in images:
+        print("  %s" % filename)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -59,6 +59,7 @@ already existed before the run are restored instead of deleted.
 
 import argparse
 import json
+import math
 import os
 import random
 import re
@@ -512,6 +513,210 @@ def _unload_pipeline(pipeline, config):
     return status
 
 
+def _resource_metric_clients(pipeline):
+    """Return the host service processes contributing to this pipeline."""
+    clients = [("detector", yolo_client)]
+    if pipeline == vision_pipelines.STEREO_NET:
+        clients.append(("depth", depth_client))
+    return clients
+
+
+def _begin_resource_metrics(pipeline, config):
+    """Reset per-process metric windows; never block a run if metrics fail."""
+    result = {
+        "sampling": {"interval_s": 1.0, "gpu_interval_s": 5.0},
+        "processes": {},
+    }
+    for label, client in _resource_metric_clients(pipeline):
+        try:
+            client.reset_metrics(config)
+            result["processes"][label] = {"reset_ok": True}
+        except Exception as error:
+            result["processes"][label] = {
+                "reset_ok": False,
+                "available": False,
+                "error": str(error),
+            }
+    return result
+
+
+def _finish_resource_metrics(pipeline, config, result):
+    """Collect CPU/RAM/GPU usage for each host service process in this run."""
+    for label, client in _resource_metric_clients(pipeline):
+        entry = result.setdefault("processes", {}).setdefault(label, {})
+        try:
+            body = client.metrics(config)
+            body.pop("ok", None)
+            entry.update(body)
+        except Exception as error:
+            entry.update({"available": False, "error": str(error)})
+    return result
+
+
+DETECTION_SCORE_WEIGHT = 0.65
+RESOURCE_SCORE_WEIGHT = 0.35
+RESOURCE_METRIC_PATHS = (
+    ("detector_cpu", ("detector", "cpu", "percent_avg")),
+    ("detector_ram", ("detector", "ram", "rss_mb_peak")),
+    ("detector_gpu_memory", ("detector", "gpu", "process_memory_mb_peak")),
+    ("depth_cpu", ("depth", "cpu", "percent_avg")),
+    ("depth_ram", ("depth", "ram", "rss_mb_peak")),
+    ("depth_gpu_memory", ("depth", "gpu", "process_memory_mb_peak")),
+)
+RESOURCE_CSV_FIELDS = (
+    ("detector_cpu_percent_avg", ("detector", "cpu", "percent_avg")),
+    ("detector_cpu_percent_peak", ("detector", "cpu", "percent_peak")),
+    ("detector_ram_rss_mb_avg", ("detector", "ram", "rss_mb_avg")),
+    ("detector_ram_rss_mb_peak", ("detector", "ram", "rss_mb_peak")),
+    ("detector_gpu_memory_mb_avg", ("detector", "gpu", "process_memory_mb_avg")),
+    ("detector_gpu_memory_mb_peak", ("detector", "gpu", "process_memory_mb_peak")),
+    ("detector_gpu_utilization_percent_avg",
+     ("detector", "gpu", "device_utilization_percent_avg")),
+    ("detector_gpu_utilization_percent_peak",
+     ("detector", "gpu", "device_utilization_percent_peak")),
+    ("depth_cpu_percent_avg", ("depth", "cpu", "percent_avg")),
+    ("depth_cpu_percent_peak", ("depth", "cpu", "percent_peak")),
+    ("depth_ram_rss_mb_avg", ("depth", "ram", "rss_mb_avg")),
+    ("depth_ram_rss_mb_peak", ("depth", "ram", "rss_mb_peak")),
+    ("depth_gpu_memory_mb_avg", ("depth", "gpu", "process_memory_mb_avg")),
+    ("depth_gpu_memory_mb_peak", ("depth", "gpu", "process_memory_mb_peak")),
+    ("depth_gpu_utilization_percent_avg",
+     ("depth", "gpu", "device_utilization_percent_avg")),
+    ("depth_gpu_utilization_percent_peak",
+     ("depth", "gpu", "device_utilization_percent_peak")),
+)
+
+
+def _finite_number(value):
+    """Return a finite float or None for blanks and non-numeric values."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _resource_metric_value(processes, path):
+    value = processes
+    for key in path:
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+        if value is None:
+            return None
+    return _finite_number(value)
+
+
+def _resource_csv_values(manifest):
+    """Return flat per-process resource columns for a run's trial rows."""
+    processes = ((manifest.get("resource_metrics") or {}).get("processes")
+                 or {})
+    values = {}
+    for field, path in RESOURCE_CSV_FIELDS:
+        number = _resource_metric_value(processes, path)
+        values[field] = "" if number is None else "%.3f" % number
+    return values
+
+
+def _resource_component_values(manifest):
+    """Extract the comparable low-is-better resource values for one run."""
+    processes = ((manifest.get("resource_metrics") or {}).get("processes")
+                 or {})
+    values = {name: _resource_metric_value(processes, path)
+              for name, path in RESOURCE_METRIC_PATHS}
+    # GPU utilization is device-wide, so record it once rather than once per
+    # service process. Prefer the detector process, then the depth process.
+    for label in ("detector", "depth"):
+        utilization = _resource_metric_value(
+            processes, (label, "gpu", "device_utilization_percent_avg"))
+        if utilization is not None:
+            values["gpu_utilization"] = utilization
+            break
+    return values
+
+
+def _resource_efficiencies(manifests):
+    """Normalize resource usage across runs; best gets 1.0, worst gets 0.0."""
+    vectors = {}
+    for index, manifest in enumerate(manifests):
+        key = manifest.get("run_key", str(index))
+        vectors[key] = _resource_component_values(manifest)
+    normalized = {key: {} for key in vectors}
+    for component in sorted({name for vector in vectors.values()
+                             for name, value in vector.items()
+                             if value is not None}):
+        pairs = [(key, vector[component]) for key, vector in vectors.items()
+                 if vector.get(component) is not None]
+        if not pairs:
+            continue
+        low = min(value for _, value in pairs)
+        high = max(value for _, value in pairs)
+        for key, value in pairs:
+            normalized[key][component] = (
+                1.0 if high <= low else (high - value) / (high - low))
+    efficiencies = {}
+    for key, scores in normalized.items():
+        efficiencies[key] = (round(sum(scores.values()) / len(scores), 3)
+                             if scores else None)
+    return vectors, normalized, efficiencies
+
+
+def _with_fields(fields, additions):
+    result = list(fields or [])
+    for name in additions:
+        if name not in result:
+            result.append(name)
+    return result
+
+
+def _apply_resource_scoring(manifests, args):
+    """Add per-process usage, efficiency, and 65/35 overall score to runs."""
+    vectors, normalized, efficiencies = _resource_efficiencies(manifests)
+    for manifest in manifests:
+        run_key = manifest.get("run_key")
+        efficiency = efficiencies.get(run_key)
+        csv_values = _resource_csv_values(manifest)
+        rows, fields = llm_trials.read_csv(manifest["trial_csv"])
+        for row in rows:
+            row.update(csv_values)
+            detection = _finite_number(row.get("score"))
+            if efficiency is None:
+                row["resource_efficiency"] = ""
+                row["overall_score"] = detection if detection is not None else ""
+            else:
+                row["resource_efficiency"] = "%.3f" % efficiency
+                row["overall_score"] = "%.3f" % (
+                    DETECTION_SCORE_WEIGHT * (detection or 0.0)
+                    + RESOURCE_SCORE_WEIGHT * efficiency)
+        fields = _with_fields(
+            fields,
+            tuple(name for name, _ in RESOURCE_CSV_FIELDS)
+            + ("resource_efficiency", "overall_score"))
+        llm_trials.write_csv(manifest["trial_csv"], rows, fields)
+        manifest["resource_scoring"] = {
+            "weights": {
+                "detection": DETECTION_SCORE_WEIGHT,
+                "resources": RESOURCE_SCORE_WEIGHT,
+            },
+            "efficiency": efficiency,
+            "raw_usage": vectors.get(run_key, {}),
+            "component_efficiencies": normalized.get(run_key, {}),
+        }
+        manifest["summary"] = llm_trials.aggregate(
+            rows, args.tolerance, args.bearing_tolerance)
+        with open(manifest["summary_json"], "w") as handle:
+            json.dump(manifest, handle, indent=2)
+    return {
+        "weights": {
+            "detection": DETECTION_SCORE_WEIGHT,
+            "resources": RESOURCE_SCORE_WEIGHT,
+        },
+        "components": list(RESOURCE_METRIC_PATHS) + [
+            ("gpu_utilization", ("gpu", "device_utilization_percent_avg"))],
+        "efficiencies": efficiencies,
+    }
+
+
 def _pipeline_outputs(args, output_root, run_key, multiple_runs):
     """Return (trial CSV, results JSONL, summary JSON) for one matrix run."""
     if not multiple_runs:
@@ -624,6 +829,7 @@ def _evaluate_pipeline(shots, root, config, args, pipeline, outputs,
     _log("[eval] starting %s tolerance=%.3f bearing_tolerance=%.3f"
          % (_pipeline_status(pipeline, config), args.tolerance,
             args.bearing_tolerance))
+    resource_metrics = _begin_resource_metrics(pipeline, config)
     for path in shots:
         try:
             shot_meta = _read_meta(path)
@@ -701,6 +907,8 @@ def _evaluate_pipeline(shots, root, config, args, pipeline, outputs,
 
     summaries = llm_trials.aggregate(
         rows, args.tolerance, args.bearing_tolerance)
+    resource_metrics = _finish_resource_metrics(
+        pipeline, config, resource_metrics)
     manifest = {
         "kind": "vision_eval",
         "created_at": datetime.now().isoformat(timespec="seconds"),
@@ -733,6 +941,7 @@ def _evaluate_pipeline(shots, root, config, args, pipeline, outputs,
         "overlays_dir": overlays_dir if save_overlays else None,
         "overlay_count": len(overlays),
         "overlay_images": overlays,
+        "resource_metrics": resource_metrics,
         "summary": summaries,
     }
     os.makedirs(os.path.dirname(os.path.abspath(summary_json)), exist_ok=True)
@@ -922,6 +1131,8 @@ def _run(args, artifacts):
     if not manifests:
         return 1
 
+    resource_scoring = _apply_resource_scoring(manifests, args)
+
     if multiple_runs:
         all_rows = []
         fields = None
@@ -950,6 +1161,7 @@ def _run(args, artifacts):
             "failed_pipelines": failed_pipelines,
             "failed_runs": failed_runs,
             "unloads": unloads,
+            "resource_scoring": resource_scoring,
             "trial_csv": combined_csv,
             "rows": len(all_rows),
             "overlays_dir": (args.overlays_dir if args.save_overlays else None),
@@ -967,6 +1179,8 @@ def _run(args, artifacts):
                     "objects": manifest["objects"],
                     "models": manifest["models"],
                     "overlay_count": manifest.get("overlay_count", 0),
+                    "resource_metrics": manifest.get("resource_metrics"),
+                    "resource_scoring": manifest.get("resource_scoring"),
                 }
                 for manifest in manifests
             },

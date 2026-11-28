@@ -31,6 +31,8 @@ except ImportError:  # pragma: no cover - host-side fallback
 
 _REAL_CONFIGURE_PIPELINE = vision_eval._configure_pipeline
 _REAL_UNLOAD_PIPELINE = vision_eval._unload_pipeline
+_REAL_BEGIN_RESOURCE_METRICS = vision_eval._begin_resource_metrics
+_REAL_FINISH_RESOURCE_METRICS = vision_eval._finish_resource_metrics
 
 REPO_ROOT = os.path.abspath(os.path.join(SRC_ROOT, "..", "..", "..", ".."))
 BLACK_BOTTLE_PILOT_ROOT = os.path.join(
@@ -129,6 +131,18 @@ class OfflineEvalTests(unittest.TestCase):
             return_value={"detector": {"ok": True, "unloaded": False}})
         self.unload_mock = unload_patch.start()
         self.addCleanup(unload_patch.stop)
+        # Resource metrics come from running host processes. Offline tests use
+        # injected model calls, so stub the HTTP sampling around each run.
+        begin_metrics_patch = mock.patch.object(
+            vision_eval, "_begin_resource_metrics",
+            return_value={"sampling": {}, "processes": {}})
+        begin_metrics_patch.start()
+        self.addCleanup(begin_metrics_patch.stop)
+        finish_metrics_patch = mock.patch.object(
+            vision_eval, "_finish_resource_metrics",
+            side_effect=lambda pipeline, config, result: result)
+        finish_metrics_patch.start()
+        self.addCleanup(finish_metrics_patch.stop)
         self.root = os.path.join(self.temp.name, "captures")
         self.capture_dir = os.path.join(self.root, "run1", "cap1")
         os.makedirs(self.capture_dir)
@@ -648,6 +662,7 @@ class OfflineEvalTests(unittest.TestCase):
         self.assertEqual(summary["pipeline"], "triangulation")
         self.assertEqual(summary["rows"], 1)
         self.assertEqual(summary["models"], ["fake-world"])
+        self.assertIn("resource_metrics", summary)
         rows, fields = llm_trials.read_csv(csv_path)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["method"], "triangulation")
@@ -1013,6 +1028,150 @@ class OfflineEvalTests(unittest.TestCase):
             _REAL_CONFIGURE_PIPELINE("stereo-net", self.config)
             detector_configure.assert_called_once_with(self.config)
             depth_configure.assert_called_once_with(self.config)
+
+    def test_resource_metrics_sample_only_processes_used_by_pipeline(self):
+        detector_sample = {
+            "ok": True, "service": "detector",
+            "cpu": {"percent_avg": 12.5},
+            "ram": {"rss_mb_peak": 512.0},
+            "gpu": {"process_memory_mb_peak": 100.0},
+        }
+        depth_sample = {
+            "ok": True, "service": "depth",
+            "cpu": {"percent_avg": 30.0},
+            "ram": {"rss_mb_peak": 1024.0},
+            "gpu": {"process_memory_mb_peak": 250.0},
+        }
+        with mock.patch.object(
+                yolo_client, "reset_metrics",
+                return_value={"ok": True}) as detector_reset, \
+             mock.patch.object(
+                 depth_client, "reset_metrics",
+                 return_value={"ok": True}) as depth_reset, \
+             mock.patch.object(
+                 yolo_client, "metrics",
+                 return_value=detector_sample) as detector_metrics, \
+             mock.patch.object(
+                 depth_client, "metrics",
+                 return_value=depth_sample) as depth_metrics:
+            tri = _REAL_BEGIN_RESOURCE_METRICS("triangulation", self.config)
+            tri = _REAL_FINISH_RESOURCE_METRICS(
+                "triangulation", self.config, tri)
+            detector_reset.assert_called_once_with(self.config)
+            depth_reset.assert_not_called()
+            detector_metrics.assert_called_once_with(self.config)
+            depth_metrics.assert_not_called()
+            self.assertEqual(set(tri["processes"]), {"detector"})
+            self.assertEqual(tri["processes"]["detector"]["cpu"],
+                             detector_sample["cpu"])
+
+            detector_reset.reset_mock()
+            detector_metrics.reset_mock()
+            stereo = _REAL_BEGIN_RESOURCE_METRICS("stereo-net", self.config)
+            stereo = _REAL_FINISH_RESOURCE_METRICS(
+                "stereo-net", self.config, stereo)
+            detector_reset.assert_called_once_with(self.config)
+            depth_reset.assert_called_once_with(self.config)
+            detector_metrics.assert_called_once_with(self.config)
+            depth_metrics.assert_called_once_with(self.config)
+            self.assertEqual(set(stereo["processes"]),
+                             {"detector", "depth"})
+            self.assertEqual(stereo["processes"]["depth"]["ram"]["rss_mb_peak"],
+                             1024.0)
+            self.assertNotIn("ok", stereo["processes"]["depth"])
+
+    def test_resource_metrics_unavailable_does_not_raise(self):
+        with mock.patch.object(
+                yolo_client, "reset_metrics",
+                side_effect=RuntimeError("service unavailable")), \
+             mock.patch.object(
+                 yolo_client, "metrics",
+                 side_effect=RuntimeError("service unavailable")):
+            result = _REAL_BEGIN_RESOURCE_METRICS(
+                "triangulation", self.config)
+            result = _REAL_FINISH_RESOURCE_METRICS(
+                "triangulation", self.config, result)
+        entry = result["processes"]["detector"]
+        self.assertFalse(entry["reset_ok"])
+        self.assertFalse(entry["available"])
+        self.assertEqual(entry["error"], "service unavailable")
+
+    def test_resource_scoring_adds_overall_score_without_changing_score(self):
+        def usage(value):
+            def process(scale):
+                return {
+                    "cpu": {"percent_avg": value * scale,
+                            "percent_peak": value * scale * 2.0},
+                    "ram": {"rss_mb_avg": value * scale * 8.0,
+                            "rss_mb_peak": value * scale * 10.0},
+                    "gpu": {
+                        "process_memory_mb_avg": value * scale,
+                        "process_memory_mb_peak": value * scale * 2.0,
+                        "device_utilization_percent_avg": value * scale,
+                        "device_utilization_percent_peak": value * scale * 2.0,
+                    },
+                }
+            return {"detector": process(1.0), "depth": process(2.0)}
+
+        manifests = []
+        for index, (detection, metrics) in enumerate((
+                (0.8, usage(10.0)),
+                (0.6, usage(20.0)),
+                (0.5, {}))):
+            csv_path = os.path.join(self.temp.name, "resource_%d.csv" % index)
+            summary_path = os.path.join(
+                self.temp.name, "resource_%d.json" % index)
+            row = llm_trials.vision_row(
+                {"id": "cap%d" % index, "target": "red ball"},
+                {"model": "m%d" % index, "method": "stereo-net"},
+                "m%d" % index, "run%d" % index)
+            row["score"] = detection
+            llm_trials.write_csv(csv_path, [row], llm_trials.VISION_FIELDS)
+            manifests.append({
+                "run_key": "run%d" % index,
+                "trial_csv": csv_path,
+                "summary_json": summary_path,
+                "resource_metrics": {"processes": metrics},
+            })
+
+        args = type("Args", (), {
+            "tolerance": 0.25, "bearing_tolerance": 5.0})()
+        scoring = vision_eval._apply_resource_scoring(manifests, args)
+
+        self.assertEqual(scoring["weights"], {"detection": 0.65,
+                                               "resources": 0.35})
+        self.assertEqual(scoring["efficiencies"]["run0"], 1.0)
+        self.assertEqual(scoring["efficiencies"]["run1"], 0.0)
+        self.assertIsNone(scoring["efficiencies"]["run2"])
+
+        rows, fields = llm_trials.read_csv(manifests[0]["trial_csv"])
+        self.assertIn("resource_efficiency", fields)
+        self.assertIn("overall_score", fields)
+        for field, _ in vision_eval.RESOURCE_CSV_FIELDS:
+            self.assertIn(field, fields)
+        self.assertAlmostEqual(float(rows[0]["detector_cpu_percent_avg"]), 10.0)
+        self.assertAlmostEqual(float(rows[0]["detector_cpu_percent_peak"]), 20.0)
+        self.assertAlmostEqual(float(rows[0]["detector_ram_rss_mb_avg"]), 80.0)
+        self.assertAlmostEqual(float(rows[0]["detector_gpu_memory_mb_peak"]), 20.0)
+        self.assertAlmostEqual(
+            float(rows[0]["detector_gpu_utilization_percent_peak"]), 20.0)
+        self.assertAlmostEqual(float(rows[0]["depth_cpu_percent_avg"]), 20.0)
+        self.assertAlmostEqual(float(rows[0]["depth_ram_rss_mb_peak"]), 200.0)
+        self.assertEqual(float(rows[0]["score"]), 0.8)
+        self.assertEqual(float(rows[0]["resource_efficiency"]), 1.0)
+        self.assertAlmostEqual(float(rows[0]["overall_score"]), 0.87)
+
+        rows, _ = llm_trials.read_csv(manifests[1]["trial_csv"])
+        self.assertAlmostEqual(float(rows[0]["overall_score"]), 0.39)
+
+        rows, _ = llm_trials.read_csv(manifests[2]["trial_csv"])
+        self.assertEqual(rows[0]["resource_efficiency"], "")
+        self.assertEqual(float(rows[0]["overall_score"]), 0.5)
+
+        with open(manifests[0]["summary_json"]) as handle:
+            summary = json.load(handle)
+        self.assertEqual(summary["resource_scoring"]["efficiency"], 1.0)
+        self.assertIn("mean_overall_score", summary["summary"][0])
 
     def test_main_configures_each_pipeline_before_its_first_shot(self):
         self._write_synthetic_pair()

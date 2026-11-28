@@ -18,10 +18,12 @@ Usage (see scripts/start_stereo_service.sh for venv/weight setup)::
 
 Endpoints::
 
-    GET  /health    -> {"ok": true, "configured": ..., "model": ..., "loaded": ...}
-    POST /configure -> {"ok": true, "model": ..., "weights": ..., "name": ...}
-    POST /depth     -> {"model": ..., "sample_source": ..., "depth_m": ...}
-    POST /unload    -> {"ok": true, "unloaded": true|false}
+    GET  /health        -> {"ok": true, "configured": ..., "model": ..., "loaded": ...}
+    GET  /metrics       -> per-process CPU/RAM/GPU usage for this service
+    POST /metrics/reset -> start a fresh metrics window
+    POST /configure     -> {"ok": true, "model": ..., "weights": ..., "name": ...}
+    POST /depth         -> {"model": ..., "sample_source": ..., "depth_m": ...}
+    POST /unload        -> {"ok": true, "unloaded": true|false}
 
 ``/unload`` releases the loaded depth model and its cache without stopping the
 HTTP process, so the evaluator can tear one pipeline down before loading models
@@ -44,6 +46,7 @@ sys.path.insert(0, str(HOST_VISION))
 
 import dense_stereo  # noqa: E402
 import detectors  # noqa: E402
+import process_metrics  # noqa: E402
 
 DEFAULT_PORT = 5007
 
@@ -52,6 +55,7 @@ _MODEL = None
 _BACKEND = None
 _MODEL_NAME = ""
 _WEIGHTS = ""
+_METRICS = process_metrics.ProcessMetrics()
 
 
 def default_weights(name):
@@ -195,17 +199,23 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        if self.path.split("?")[0] != "/health":
-            self._json(404, {"error": "not found"})
+        route = self.path.split("?")[0]
+        if route == "/health":
+            self._json(200, {
+                "ok": True,
+                "configured": bool(_CONFIG),
+                "model": _BACKEND,
+                "name": _MODEL_NAME,
+                "weights": _WEIGHTS,
+                "loaded": _MODEL is not None,
+            })
             return
-        self._json(200, {
-            "ok": True,
-            "configured": bool(_CONFIG),
-            "model": _BACKEND,
-            "name": _MODEL_NAME,
-            "weights": _WEIGHTS,
-            "loaded": _MODEL is not None,
-        })
+        if route == "/metrics":
+            body = {"ok": True, "service": "depth"}
+            body.update(_METRICS.summary())
+            self._json(200, body)
+            return
+        self._json(404, {"error": "not found"})
 
     def do_POST(self):
         route = self.path.split("?")[0]
@@ -214,6 +224,10 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
         except (ValueError, UnicodeDecodeError) as error:
             self._json(400, {"error": "invalid JSON body: %s" % error})
+            return
+        if route == "/metrics/reset":
+            _METRICS.reset()
+            self._json(200, {"ok": True, "service": "depth", "reset": True})
             return
         if route == "/configure":
             try:
@@ -295,6 +309,7 @@ def main(argv=None):
         })
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
+    _METRICS.start()
     print("Stereo depth service on http://%s:%d" % (args.host, args.port),
           flush=True)
     if args.model:
