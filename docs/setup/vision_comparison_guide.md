@@ -677,8 +677,9 @@ depth backend (for `stereo-net`), its `run_key`, the shared `shuffle_seed`, the
 resulting `shot_order` (paths relative to `--captures-dir`), `scene_order`,
 `shots_per_scene`, and `objects_per_scene`. It also records `resource_metrics`
 with one entry per host service process used by that run: average/peak/current
-CPU percentage, RSS/VMS RAM in MB and percent, and NVIDIA process GPU memory in
-MB plus GPU-wide utilization. The GPU memory field is per process; utilization
+CPU percentage (0–100% of total logical CPU capacity), RSS/VMS RAM in MB and
+percent, and NVIDIA process GPU memory in MB plus GPU-wide utilization. The GPU
+memory field is per process; utilization
 is device-wide because `nvidia-smi` does not expose per-process percentages.
 A missing service or GPU is recorded as unavailable and does not fail the run.
 `vision_eval` also writes the service's per-run CPU average/peak, RSS RAM
@@ -834,7 +835,7 @@ Fill in the answer and ground-truth columns (including
 | `distance_within_tolerance` | Error is within `--tolerance`. |
 | `obstacle_correct` | Obstacle description matches. |
 | `score` | Detection-only mean of the checks that apply to that row. |
-| `detector_cpu_percent_avg`, `detector_cpu_percent_peak` | Detector service CPU use for the run. |
+| `detector_cpu_percent_avg`, `detector_cpu_percent_peak` | Detector service CPU use for the run, as a 0–100% share of total logical CPU capacity. |
 | `detector_ram_rss_mb_avg`, `detector_ram_rss_mb_peak` | Detector service resident RAM for the run. |
 | `detector_gpu_memory_mb_avg`, `detector_gpu_memory_mb_peak` | Detector process GPU memory for the run. |
 | `detector_gpu_utilization_percent_avg`, `detector_gpu_utilization_percent_peak` | GPU-wide utilization while the detector service ran. |
@@ -870,9 +871,12 @@ the newest `data/vision/vision_eval_<timestamp>_seed_<seed>/` folder (or an
 explicit `--eval-dir`; older outputs kept beside the captures are still found);
 it does not contact a model service or re-score captures. It writes
 `vision_eval_plots/` inside that same eval folder, including overall score,
-detection-only score, resource efficiency, visibility, distance/bearing MAE and
-RMSE, latency, tolerance-rate, latency-vs-accuracy, stereo-net
-detector-by-depth, per-object, per-scene, and scene-difficulty plots. Point it
+detection performance, resource efficiency, CPU/RAM and device-wide GPU
+utilization percentages by pipeline and by configuration, visibility,
+distance/bearing MAE
+and RMSE, latency, tolerance-rate, latency-vs-accuracy, stereo-net
+detector-by-depth, object-difficulty, per-object, per-scene, and
+scene-difficulty plots. Point it
 at a pilot capture tree or pass `--pilot` to select the newest
 `pilot_vision_eval_*` folder instead.
 `config_metrics.csv` and `config_metrics.json` include the separate per-process
@@ -880,8 +884,11 @@ CPU/RAM/GPU columns alongside the score and accuracy metrics. The
 `per_object_*` and `per_scene_*`
 CSV/JSON tables, and `README.md` in that directory contain the underlying values
 and a short summary. The drill-down tables aggregate the same trial rows by
-scene, object label, and scene/object/configuration. Pass `--output-dir DIR` to
-place them elsewhere.
+scene, object label, and scene/object/configuration. `object_difficulty.png`
+ranks object labels from hardest to easiest by detection performance with 95%
+confidence intervals and shows visibility, distance, and bearing success rates;
+absent-target `none` captures are excluded. Pass `--output-dir DIR` to place
+them elsewhere.
 
 ## Experiment discipline
 

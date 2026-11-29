@@ -168,9 +168,78 @@ Vision metrics: `visible_correct`, `lateral_bearing_deg`, `bearing_error_deg`,
 `bearing_within_tolerance`, `distance_error_m`, `distance_within_tolerance`,
 `obstacle_correct`, `score`, per-process CPU/RAM/GPU columns,
 `resource_efficiency`, and `overall_score`. The resource columns are prefixed
-`detector_` or `depth_` and include average/peak CPU percent, resident RAM MB,
-GPU process memory MB, and GPU-wide utilization percent. `score` stays
-detection-only; `vision_eval` adds the resource columns after each run and adds
-the efficiency/overall columns after comparing all evaluated configs.
-Planning metrics: `action_mentioned`, `args_mentioned`, and `score` (from
-`gt_success` when recorded).
+`detector_` or `depth_` and include average/peak CPU percent (0–100% of total
+logical CPU capacity), resident RAM MB, GPU process memory MB, and GPU-wide
+utilization percent. Planning metrics are
+`action_mentioned`, `args_mentioned`, and `score` (from `gt_success` when
+recorded).
+
+### Scoring rubric
+
+`score` and `analyze` use the same detection-only rubric. Defaults are 0.25 m
+distance tolerance and 5° bearing tolerance, overridable with `--tolerance` and
+`--bearing-tolerance`. Each applicable check is binary (0 or 1); the row's
+`score` is the mean of those checks, rounded to three decimals. Blank or
+not-applicable checks are excluded, not counted as failures.
+
+- `visible_correct` is always included once ground truth exists: reported
+  `target_visible` must equal `gt_target_visible`.
+- If the target is absent, only `visible_correct` applies, plus
+  `obstacle_correct` when `gt_obstacle_ahead` is filled. A correct
+  non-detection scores 1.0 and a false positive scores 0 for visibility.
+  `vision_eval` forces captures labelled `none` into this case and clears their
+  distance, offset, and bearing.
+- If the target is visible, add `distance_within_tolerance` when both answer
+  and truth have distance (`abs(predicted - truth) <= tolerance`),
+  `bearing_within_tolerance` when both have lateral bearing
+  (`abs(predicted - truth) <= bearing tolerance`), and `obstacle_correct` when
+  `gt_obstacle_ahead` is filled.
+- `distance_error_m` and `bearing_error_deg` are absolute errors. MAE and RMSE
+  exclude rows with blank errors; RMSE is the square root of the mean squared
+  error over the same subset.
+
+| Check | When it applies | Pass condition | Contribution |
+| --- | --- | --- | --- |
+| `visible_correct` | ground truth visibility is present | reported `target_visible` equals `gt_target_visible` | 1 or 0 |
+| `distance_within_tolerance` | target visible and both distances present | `abs(predicted - truth) <= 0.25 m` | 1 or 0 |
+| `bearing_within_tolerance` | target visible and both bearings present | `abs(predicted - truth) <= 5°` | 1 or 0 |
+| `obstacle_correct` | `gt_obstacle_ahead` is filled | reported obstacle equals ground truth | 1 or 0 |
+
+Worked examples (`n/a` means the check is blank and excluded from the mean):
+
+| Case | Visible | Distance | Bearing | Obstacle | Checks used | Detection `score` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Visible target, every check passes | 1 | 1 | 1 | 1 | 4 | `(1+1+1+1)/4 = 1.000` |
+| Visible target, distance outside tolerance | 1 | 0 | 1 | 1 | 4 | `3/4 = 0.750` |
+| Visible target, no bearing reported | 1 | 1 | n/a | 1 | 3 | `3/3 = 1.000` |
+| Correct non-detection, no obstacle truth | 1 | n/a | n/a | n/a | 1 | `1/1 = 1.000` |
+| False positive on a `none` capture | 0 | n/a | n/a | n/a | 1 | `0/1 = 0.000` |
+| Correct non-detection with obstacle truth | 1 | n/a | n/a | 1 | 2 | `2/2 = 1.000` |
+
+`vision_eval` also writes per-configuration resource columns and a resource
+score. Efficiency is the unweighted mean of the available low-is-better
+components: detector CPU average, detector RAM RSS peak, detector GPU
+process-memory peak, depth CPU average, depth RAM RSS peak, depth GPU
+process-memory peak, and device-wide GPU utilization average. Each component is
+min-max normalized across the configurations in the same evaluation (lowest
+usage 1.0, highest 0.0, linear between); missing components are skipped, and a
+run with none usable has blank efficiency. Then
+`overall_score = 0.65 × score + 0.35 × resource_efficiency`, falling back to
+`score` when efficiency is blank. The `score` column remains detection-only;
+`overall_score` is the resource-aware value.
+
+| Layer | Formula | Range | CSV column |
+| --- | --- | --- | --- |
+| Detection | mean of applicable binary checks | 0–1 | `score` |
+| Resource efficiency | mean of normalized CPU/RAM/GPU components across configs | 0–1 | `resource_efficiency` |
+| Overall | `0.65 × score + 0.35 × resource_efficiency` | 0–1 | `overall_score` |
+
+If efficiency is blank, `overall_score` copies `score`; it never penalizes a
+run for unavailable resource telemetry.
+
+`analyze` reports descriptive statistics over nonblank numeric values and pairs
+vision rows by `run_id` + `ask_id` (planning by `run_id` + `prompt`). Comparisons
+keep only matched IDs where both models have the metric, report
+`model_a - model_b`, use two-sided paired t-tests with Holm-adjusted p-values
+and Cohen's dz, and count strictly positive/equal/negative differences. Its
+`score` metric is detection-only, not resource-aware `overall_score`.

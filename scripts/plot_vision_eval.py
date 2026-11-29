@@ -74,6 +74,9 @@ DETECTOR_COLORS = {
     "yoloe_26": "#ff7f0e",
     "grounding_dino": "#9467bd",
 }
+PIPELINE_ORDER = ("triangulation", "stereo-net")
+RESOURCE_PROCESS_COLORS = {"detector": "#4c72b0", "depth": "#dd8452"}
+RESOURCE_DEVICE_COLOR = "#8172b3"
 
 plt.rcParams.update({
     "figure.facecolor": "white",
@@ -149,6 +152,61 @@ def read_trials(path):
         return list(csv.DictReader(handle))
 
 
+def _legacy_cpu_divisor(summary):
+    """Scale old psutil CPU values into 0–100% of total logical CPU capacity."""
+    processes = (summary.get("resource_metrics") or {}).get("processes") or {}
+    if any((process.get("cpu") or {}).get("logical_cpus")
+           for process in processes.values()):
+        return 1.0
+    return float(os.cpu_count() or 1)
+
+
+def _system_ram_total_mb():
+    """Return total physical memory in MB, or None if it is unavailable."""
+    sysconf = getattr(os, "sysconf", None)
+    if sysconf is None:
+        return None
+    try:
+        pages = sysconf("SC_PHYS_PAGES")
+        page_size = sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not pages or not page_size:
+        return None
+    return pages * page_size / (1024.0 * 1024.0)
+
+
+def _summary_ram_percent(summary, process_name):
+    """Read a service's RAM percentage from a run summary manifest."""
+    processes = (summary.get("resource_metrics") or {}).get("processes") or {}
+    ram = (processes.get(process_name) or {}).get("ram") or {}
+    value = as_float(ram.get("percent_avg"))
+    if value is None:
+        rss_mb = as_float(ram.get("rss_mb_avg"))
+        total_mb = _system_ram_total_mb()
+        if rss_mb is not None and total_mb:
+            value = 100.0 * rss_mb / total_mb
+    return stats([value] if value is not None else [])
+
+
+def _resource_axis_max(values):
+    """Choose a readable percentage axis ceiling, capped at 100%."""
+    upper = max([float(value) for value in values if value is not None]
+                + [0.0])
+    if upper <= 0:
+        return 1.0
+    padded = upper * 1.25
+    if padded <= 1.0:
+        step = 0.2
+    elif padded <= 10.0:
+        step = 1.0
+    elif padded <= 25.0:
+        step = 5.0
+    else:
+        step = 10.0
+    return min(100.0, math.ceil(padded / step) * step)
+
+
 def read_config(captures_dir, run_key, rows=None):
     summary_path = os.path.join(
         captures_dir, "vision_eval_%s_summary.json" % run_key)
@@ -191,8 +249,13 @@ def read_config(captures_dir, run_key, rows=None):
             as_float(row.get("bearing_error_deg")) for row in rows],
         "obstacle": [as_rate(row.get("obstacle_correct")) for row in rows],
     }
+    cpu_divisor = _legacy_cpu_divisor(summary)
     for field in RESOURCE_CSV_FIELDS:
-        columns[field] = [as_float(row.get(field)) for row in rows]
+        values = [as_float(row.get(field)) for row in rows]
+        if "cpu_percent" in field and cpu_divisor != 1.0:
+            values = [None if value is None else value / cpu_divisor
+                      for value in values]
+        columns[field] = values
     out = {
         "run_key": run_key,
         "pipeline": pipeline,
@@ -206,6 +269,8 @@ def read_config(captures_dir, run_key, rows=None):
     }
     for name, values in columns.items():
         out[name] = stats(values)
+    out["detector_ram_percent"] = _summary_ram_percent(summary, "detector")
+    out["depth_ram_percent"] = _summary_ram_percent(summary, "depth")
     for source, target in (("distance_error", "distance_rmse"),
                            ("bearing_error", "bearing_rmse")):
         out[target] = {
@@ -230,7 +295,7 @@ def read_config(captures_dir, run_key, rows=None):
 METRIC_FIELDS = (
     "rows", "shots", "errors",
     "score_mean", "score_ci95",
-    "detection_score_mean", "detection_score_ci95",
+    "detection_performance_mean", "detection_performance_ci95",
     "resource_efficiency_mean", "resource_efficiency_ci95",
     "visible_mean", "visible_ci95",
     "distance_ok_mean", "distance_mae_m", "distance_mae_ci95",
@@ -298,6 +363,8 @@ def metrics_for_rows(rows):
     for name, stat in computed.items():
         result["%s_mean" % name] = stat["mean"]
         result["%s_ci95" % name] = stat["ci95"]
+    result["detection_performance_mean"] = result.pop("detection_score_mean")
+    result["detection_performance_ci95"] = result.pop("detection_score_ci95")
     result["distance_mae_m"] = computed["distance_error"]["mean"]
     result["distance_mae_ci95"] = computed["distance_error"]["ci95"]
     result["distance_rmse_m"] = computed["distance_error"]["rmse"]
@@ -440,6 +507,209 @@ def plot_grouped_bars(path, configs, subtitle):
                 va="center", fontsize=8)
     ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=2,
               frameon=False, fontsize=10)
+    fig.savefig(path, dpi=200)
+    plt.close(fig)
+
+
+def _pipeline_resource_means(configs, pipeline, fields):
+    """Average per-configuration resource means within one pipeline."""
+    selected = [config for config in configs
+                if config.get("pipeline") == pipeline]
+    means = {}
+    for field in fields:
+        values = [(config.get(field) or {}).get("mean") for config in selected]
+        usable = [value for value in values if value is not None]
+        means[field] = sum(usable) / len(usable) if usable else None
+    return means, len(selected)
+
+
+def plot_resource_usage_by_pipeline(path, configs, subtitle):
+    """Show average CPU, RAM, and device-wide GPU utilization per pipeline."""
+    pipelines = [name for name in PIPELINE_ORDER
+                 if any(config.get("pipeline") == name for config in configs)]
+    pipelines += [name for name in dict.fromkeys(
+        config.get("pipeline") for config in configs)
+        if name and name not in pipelines]
+    if not pipelines:
+        return
+
+    panels = (
+        ("detector_cpu_percent_avg", "depth_cpu_percent_avg",
+         "Mean CPU usage", "percent", lambda value: "%.1f%%" % value),
+        ("detector_ram_percent", "depth_ram_percent",
+         "Mean RAM usage", "percent of system RAM",
+         lambda value: "%.1f%%" % value),
+        ("detector_gpu_utilization_percent_avg", None,
+         "Mean GPU utilization", "device-wide percent",
+         lambda value: "%.1f%%" % value),
+    )
+    fields = [field for detector_field, depth_field, _, _, _ in panels
+              for field in (detector_field, depth_field) if field]
+    data = {}
+    for pipeline in pipelines:
+        data[pipeline] = _pipeline_resource_means(configs, pipeline, fields)
+
+    fig, axes = plt.subplots(1, len(panels), figsize=(15, 6.5))
+    fig.subplots_adjust(left=0.07, right=0.98, top=0.82, bottom=0.20,
+                        wspace=0.28)
+    fig.suptitle("Mean resource usage by pipeline", fontsize=17,
+                 fontweight="bold", y=0.985)
+    fig.text(0.055, 0.950, subtitle, fontsize=9, color="#777777",
+             ha="left", va="top")
+
+    x = list(range(len(pipelines)))
+    for ax, (detector_field, depth_field, title, xlabel, fmt) in zip(
+            axes.ravel(), panels):
+        ax.set_title("%s (%s)" % (title, xlabel), fontsize=11, pad=8)
+        related = [detector_field] + ([depth_field] if depth_field else [])
+        if not any(data[name][0][field] is not None
+                   for name in pipelines for field in related):
+            ax.text(0.5, 0.5, "no telemetry available", ha="center",
+                    va="center", transform=ax.transAxes, fontsize=10,
+                    color="#777777")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            continue
+
+        detector = [data[name][0][detector_field] or 0.0 for name in pipelines]
+        if depth_field:
+            depth = [data[name][0][depth_field] or 0.0 for name in pipelines]
+            ax.bar(x, detector, color=RESOURCE_PROCESS_COLORS["detector"],
+                   label="detector", width=0.58, alpha=0.95)
+            ax.bar(x, depth, bottom=detector,
+                   color=RESOURCE_PROCESS_COLORS["depth"],
+                   label="depth", width=0.58, alpha=0.95)
+            totals = [first + second for first, second in zip(detector, depth)]
+        else:
+            ax.bar(x, detector, color=RESOURCE_DEVICE_COLOR,
+                   label="device-wide", width=0.58, alpha=0.95)
+            totals = detector
+
+        ax.set_xticks(x)
+        ax.set_xticklabels([
+            "%s\n(%d configs)" % (name, data[name][1]) for name in pipelines],
+            fontsize=9)
+        ax.yaxis.set_major_formatter(plt.FuncFormatter(
+            lambda value, _: fmt(value)))
+        axis_max = _resource_axis_max(totals)
+        ax.set_ylim(0, axis_max)
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=6))
+        for index, total in enumerate(totals):
+            ax.text(index, min(total + 0.04 * axis_max, 0.97 * axis_max),
+                    fmt(total), ha="center", va="bottom", fontsize=8)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    handles = [
+        Patch(facecolor=RESOURCE_PROCESS_COLORS["detector"],
+              label="detector service"),
+        Patch(facecolor=RESOURCE_PROCESS_COLORS["depth"],
+              label="depth service (stereo-net only)"),
+        Patch(facecolor=RESOURCE_DEVICE_COLOR,
+              label="device-wide GPU utilization"),
+    ]
+    fig.legend(handles=handles, loc="lower center", ncol=3,
+               bbox_to_anchor=(0.5, 0.015), frameon=False, fontsize=10)
+    fig.savefig(path, dpi=200)
+    plt.close(fig)
+
+
+def plot_resource_usage_by_config(path, configs, subtitle):
+    """Show CPU, RAM, and GPU utilization for every pipeline configuration."""
+    if not configs:
+        return
+    pipeline_order = {name: index for index, name in enumerate(PIPELINE_ORDER)}
+    ordered = sorted(configs, key=lambda config: (
+        pipeline_order.get(config.get("pipeline"), len(pipeline_order)),
+        str(config.get("short") or config.get("run_key") or "")))
+    panels = (
+        (("detector_cpu_percent_avg", "depth_cpu_percent_avg"),
+         "Mean CPU usage", "percent", lambda value: "%.1f%%" % value),
+        (("detector_ram_percent", "depth_ram_percent"),
+         "Mean RAM usage", "percent of system RAM",
+         lambda value: "%.1f%%" % value),
+        (("detector_gpu_utilization_percent_avg",),
+         "Mean GPU utilization", "device-wide percent",
+         lambda value: "%.1f%%" % value),
+    )
+    fields = {field for names, _, _, _ in panels for field in names}
+    values = [
+        {field: (config.get(field) or {}).get("mean") for field in fields}
+        for config in ordered]
+    y = list(range(len(ordered)))
+    labels = [_tiny_config(str(config.get("short") or config.get("run_key")))
+              for config in ordered]
+
+    fig, axes = plt.subplots(
+        1, len(panels), figsize=(16, max(7.5, 0.48 * len(ordered) + 2.8)))
+    fig.subplots_adjust(left=0.13, right=0.98, top=0.84, bottom=0.16,
+                        wspace=0.34)
+    fig.suptitle("Resource usage by pipeline configuration", fontsize=17,
+                 fontweight="bold", y=0.985)
+    fig.text(0.055, 0.950, subtitle, fontsize=9, color="#777777",
+             ha="left", va="top")
+    fig.text(0.055, 0.925,
+             "Axes are scaled to the observed maximum (capped at 100%): CPU "
+             "share of logical capacity, RAM share of system memory, GPU "
+             "device-wide utilization. Detector and depth CPU/RAM are stacked; "
+             "GPU process memory is omitted because no telemetry was recorded.",
+             fontsize=9, color="#777777", ha="left", va="top")
+
+    for ax, (field_names, title, xlabel, fmt) in zip(axes, panels):
+        ax.set_title("%s (%s)" % (title, xlabel), fontsize=11, pad=8)
+        if not any(values[index][field] is not None
+                   for index in range(len(ordered)) for field in field_names):
+            ax.text(0.5, 0.5, "no telemetry available", ha="center",
+                    va="center", transform=ax.transAxes, fontsize=10,
+                    color="#777777")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            continue
+
+        series = []
+        if len(field_names) == 2:
+            series = [
+                (field_names[0], RESOURCE_PROCESS_COLORS["detector"]),
+                (field_names[1], RESOURCE_PROCESS_COLORS["depth"]),
+            ]
+        else:
+            series = [(field_names[0], RESOURCE_DEVICE_COLOR)]
+        lefts = [0.0] * len(ordered)
+        for field, color in series:
+            widths = [values[index][field] or 0.0
+                      for index in range(len(ordered))]
+            ax.barh(y, widths, left=lefts, height=0.66, color=color,
+                    alpha=0.95)
+            lefts = [left + width for left, width in zip(lefts, widths)]
+        axis_max = _resource_axis_max(lefts)
+        ax.set_xlim(0, axis_max)
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=6))
+        ax.set_yticks(y)
+        ax.set_yticklabels(labels, fontsize=8)
+        ax.invert_yaxis()
+        ax.xaxis.set_major_formatter(plt.FuncFormatter(
+            lambda value, _: fmt(value)))
+        for index, total in enumerate(lefts):
+            ax.text(min(total + 0.04 * axis_max, 0.97 * axis_max), index,
+                    fmt(total), va="center", fontsize=7.5)
+        for side in ("top", "right", "left"):
+            ax.spines[side].set_visible(False)
+        ax.tick_params(axis="y", length=0)
+
+    handles = [
+        Patch(facecolor=RESOURCE_PROCESS_COLORS["detector"],
+              label="detector service"),
+        Patch(facecolor=RESOURCE_PROCESS_COLORS["depth"],
+              label="depth service (stereo-net only)"),
+        Patch(facecolor=RESOURCE_DEVICE_COLOR,
+              label="device-wide GPU utilization"),
+    ]
+    fig.legend(handles=handles, loc="lower center", ncol=3,
+               bbox_to_anchor=(0.5, 0.015), frameon=False, fontsize=9)
     fig.savefig(path, dpi=200)
     plt.close(fig)
 
@@ -679,11 +949,97 @@ def plot_scene_difficulty(path, scene_summary, subtitle):
     plt.close(fig)
 
 
+def plot_object_difficulty(path, object_summary, subtitle):
+    """Rank detectable objects by detection performance, hardest first."""
+    records = []
+    for record in object_summary or ():
+        name = str(record.get("object") or "").strip()
+        value = record.get("detection_performance_mean")
+        if name and name.lower() != "none" and value is not None:
+            records.append(record)
+    records.sort(key=lambda rec: float(rec["detection_performance_mean"]))
+    if not records:
+        return
+
+    scores = [float(rec["detection_performance_mean"]) for rec in records]
+    ci = [float(rec.get("detection_performance_ci95") or 0.0)
+          for rec in records]
+    names = [str(rec["object"]) for rec in records]
+    shots = [int(rec.get("shots") or 0) for rec in records]
+    y = list(range(len(records)))
+    low, high = min(scores), max(scores)
+    cmap = plt.get_cmap("RdYlGn")
+    colors = [
+        cmap(0.10 + 0.80 * (score - low) / (high - low))
+        if high > low else cmap(0.5) for score in scores]
+
+    fig, (ax_perf, ax_checks) = plt.subplots(
+        1, 2, figsize=(15, max(5.2, 0.70 * len(records) + 2.8)),
+        gridspec_kw={"width_ratios": (1.10, 1.0)})
+    fig.subplots_adjust(left=0.22, right=0.96, top=0.84, bottom=0.16,
+                        wspace=0.38)
+    fig.suptitle("Most difficult objects to detect", fontsize=17,
+                 fontweight="bold", y=0.985)
+    fig.text(0.055, 0.950, subtitle, fontsize=9, color="#777777",
+             ha="left", va="top")
+    fig.text(0.055, 0.925,
+             "Ranked by detection performance (lower = harder); "
+             "absent-target `none` captures are excluded",
+             fontsize=9, color="#777777", ha="left", va="top")
+
+    ax_perf.barh(y, scores, height=0.66, color=colors, xerr=ci,
+                 error_kw={"ecolor": "#333333", "elinewidth": 1, "capsize": 3})
+    ax_perf.set_yticks(y)
+    ax_perf.set_yticklabels([
+        "%s\n(%d shots)" % (name, count)
+        for name, count in zip(names, shots)], fontsize=9)
+    ax_perf.invert_yaxis()
+    ax_perf.set_xlim(0, 1.0)
+    ax_perf.set_xlabel("detection performance (0–1)")
+    ax_perf.set_title("Hardest first · 95% CI", loc="left", fontsize=11)
+    overall = sum(scores) / len(scores)
+    ax_perf.axvline(overall, color="#555555", linestyle="--", linewidth=1)
+    ax_perf.text(overall, -0.55, "mean", color="#555555", fontsize=8,
+                 ha="center", va="bottom")
+    for index, (score, error) in enumerate(zip(scores, ci)):
+        ax_perf.text(min(score + error + 0.015, 0.98), index,
+                     "%.3f" % score, va="center", fontsize=9)
+
+    width = 0.25
+    checks = (
+        ("visibility", "visible_mean", "#4c72b0"),
+        ("within distance", "distance_ok_mean", "#55a868"),
+        ("within bearing", "bearing_ok_mean", "#c44e52"),
+    )
+    for offset, (label, key, color) in zip((-width, 0.0, width), checks):
+        values = [float(rec.get(key) or 0.0) for rec in records]
+        ax_checks.barh([index + offset for index in y], values,
+                       height=width * 0.90, color=color, label=label)
+    ax_checks.set_yticks(y)
+    ax_checks.set_yticklabels([])
+    ax_checks.invert_yaxis()
+    ax_checks.set_xlim(0, 1.0)
+    ax_checks.set_xlabel("row-wise success rate (0–1)")
+    ax_checks.set_title("Which checks are failing", loc="left", fontsize=11)
+    handles = [Patch(facecolor=color, label=label)
+               for label, _, color in checks]
+    ax_checks.legend(handles=handles, loc="lower center",
+                     bbox_to_anchor=(0.5, -0.22), ncol=3,
+                     frameon=False, fontsize=9)
+
+    for ax in (ax_perf, ax_checks):
+        for side in ("top", "right", "left"):
+            ax.spines[side].set_visible(False)
+        ax.tick_params(axis="y", length=0)
+    fig.savefig(path, dpi=200)
+    plt.close(fig)
+
+
 def write_metrics_table(path, configs):
     fields = (
         "run_key", "pipeline", "detector", "depth", "model", "rows", "errors",
         "score_mean", "score_ci95",
-        "detection_score_mean", "detection_score_ci95",
+        "detection_performance_mean", "detection_performance_ci95",
         "resource_efficiency_mean", "resource_efficiency_ci95",
         *RESOURCE_CSV_FIELDS,
         "visible_mean", "visible_ci95",
@@ -707,9 +1063,9 @@ def write_metrics_table(path, configs):
                 "errors": config["errors"],
                 "score_mean": "%.6f" % mean_of(config, "score"),
                 "score_ci95": "%.6f" % config["score"]["ci95"],
-                "detection_score_mean": "%.6f" % mean_of(
+                "detection_performance_mean": "%.6f" % mean_of(
                     config, "detection_score"),
-                "detection_score_ci95": "%.6f" % config[
+                "detection_performance_ci95": "%.6f" % config[
                     "detection_score"]["ci95"],
                 "resource_efficiency_mean": (
                     "" if config["resource_efficiency"]["mean"] is None
@@ -743,7 +1099,8 @@ def write_metrics_table(path, configs):
             })
 
 
-def write_report(path, configs, combined, images, subtitle, drilldown=None):
+def write_report(path, configs, combined, images, subtitle, drilldown=None,
+                 object_summary=None):
     best = {
         "score": max(configs, key=lambda cfg: mean_of(cfg, "score")),
         "detection": max(configs, key=lambda cfg: mean_of(
@@ -783,10 +1140,23 @@ def write_report(path, configs, combined, images, subtitle, drilldown=None):
         "",
         "- Best mean overall score (65%% accuracy + 35%% efficiency): **%s** (%.3f)" % (
             best["score"]["short"], mean_of(best["score"], "score")),
-        "- Best detection-only score: **%s** (%.3f)" % (
+        "- Best detection performance: **%s** (%.3f)" % (
             best["detection"]["short"],
             mean_of(best["detection"], "detection_score")),
     ]
+    detectable = [
+        rec for rec in (object_summary or ())
+        if str(rec.get("object") or "").strip().lower() != "none"
+        and rec.get("detection_performance_mean") is not None]
+    if detectable:
+        hardest = min(
+            detectable, key=lambda rec: float(rec["detection_performance_mean"]))
+        lines.append(
+            "- Hardest object to detect: **%s** (%.3f detection performance, "
+            "%d shots)" % (
+                hardest["object"],
+                float(hardest["detection_performance_mean"]),
+                int(hardest.get("shots") or 0)))
     if best["resource"]:
         lines.append("- Best resource efficiency: **%s** (%.3f)" % (
             best["resource"]["short"],
@@ -823,6 +1193,26 @@ def write_report(path, configs, combined, images, subtitle, drilldown=None):
         "The accuracy-versus-latency plot uses numbered markers with a matching "
         "numbered legend so clustered configurations do not produce overlapping labels. "
         "Its y-axis is zoomed to the observed score range.",
+        "The resource-usage-by-pipeline figure averages each configuration's "
+        "mean CPU, RAM, and device-wide GPU utilization within its pipeline. "
+        "Each axis is scaled to its observed maximum, capped at 100%: CPU is "
+        "a share of total logical CPU capacity, RAM is a share of system "
+        "memory, and GPU utilization is device-wide. Older CSVs with psutil "
+        "per-core CPU percentages are scaled by the logical core count. "
+        "Detector and depth "
+        "service usage are stacked where both apply. Panels with no usable "
+        "telemetry are labelled `no telemetry available`.",
+        "The per-configuration resource chart shows the same CPU, RAM, and GPU "
+        "utilization metrics for each matrix run, with each axis scaled to its "
+        "observed maximum (capped at 100%). "
+        "Detector and depth service CPU/RAM are stacked, GPU utilization is "
+        "device-wide, and GPU process memory is omitted because no telemetry "
+        "was recorded.",
+        "The object-difficulty chart ranks detectable labels from hardest to "
+        "easiest by detection performance with 95% confidence intervals; the "
+        "right panel shows visibility, distance, and bearing success rates. "
+        "Absent-target `none` captures are excluded because they are not objects "
+        "to detect.",
     ])
     drilldown = drilldown or {}
     if drilldown:
@@ -870,7 +1260,7 @@ def write_report(path, configs, combined, images, subtitle, drilldown=None):
         "",
         "## All configurations",
         "",
-        "| Configuration | Overall | Detection | Efficiency | Visibility | Distance MAE | Distance RMSE | Within distance | Bearing MAE | Bearing RMSE | Within bearing | Latency | Rows |",
+        "| Configuration | Overall | Detection performance | Efficiency | Visibility | Distance MAE | Distance RMSE | Within distance | Bearing MAE | Bearing RMSE | Within bearing | Latency | Rows |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
     for config in sorted(configs, key=lambda cfg: mean_of(cfg, "score"),
@@ -891,13 +1281,66 @@ def write_report(path, configs, combined, images, subtitle, drilldown=None):
             mean_of(config, "latency"), config["rows"]))
     lines.extend([
         "",
-        "Overall score is `0.65 × detection score + 0.35 × resource efficiency`; "
-        "efficiency is normalized across the evaluated configurations, with lower "
-        "CPU/RAM/GPU usage scoring higher. It falls back to detection score when "
-        "resource metrics are unavailable.",
-        "Distance and bearing errors exclude rows with blank metric cells. "
-        "RMSE is the square root of the mean squared error over those same rows.",
-        "Confidence intervals use a normal approximation (1.96 × SEM).",
+        "## Scoring rubric",
+        "",
+        "### Detection score (per row)",
+        "",
+        "`llm_trials analyze` re-scores every row with the same rubric as "
+        "`llm_trials score`. Defaults are a 0.25 m distance tolerance and a 5° "
+        "bearing tolerance; `--tolerance` and `--bearing-tolerance` override "
+        "them. Each applicable check is binary (0 or 1) and the row's detection "
+        "`score` is their mean, rounded to three decimals. Blank checks are "
+        "not applicable and are excluded rather than counted as failures.",
+        "",
+        "- `visible_correct` is always included once ground truth is present: "
+        "the reported `target_visible` must equal `gt_target_visible`.",
+        "- For an absent target (`gt_target_visible=false`), only "
+        "`visible_correct` applies, plus `obstacle_correct` when "
+        "`gt_obstacle_ahead` is filled. A correct non-detection scores 1.0 and "
+        "a reported detection scores 0 for visibility. `vision_eval` forces "
+        "captures labelled `none` to this case and clears their distance, "
+        "offset, and bearing.",
+        "- For a visible target, add `distance_within_tolerance` when both the "
+        "answer and ground truth have distance (`abs(predicted - truth) <= "
+        "tolerance`), `bearing_within_tolerance` when both have lateral "
+        "bearing (`abs(predicted - truth) <= bearing tolerance`), and "
+        "`obstacle_correct` when `gt_obstacle_ahead` is filled.",
+        "- `distance_error_m` and `bearing_error_deg` are absolute errors. "
+        "MAE and RMSE use only rows with a nonblank error; RMSE is the square "
+        "root of the mean squared error over that same subset.",
+        "",
+        "### Resource efficiency and overall score",
+        "",
+        "Resource efficiency is one number per configuration, shared by all of "
+        "that configuration's rows. It is the unweighted mean of the available "
+        "low-is-better components: detector CPU average, detector RAM RSS peak, "
+        "detector GPU process-memory peak, depth CPU average, depth RAM RSS "
+        "peak, depth GPU process-memory peak, and device-wide GPU utilization "
+        "average. Each component is min-max normalized across the configurations "
+        "in this evaluation: the lowest usage scores 1.0, the highest 0.0, with "
+        "linear interpolation between. Missing components are skipped; a run "
+        "without any usable component has blank efficiency.",
+        "",
+        "`overall_score = 0.65 × detection score + 0.35 × resource efficiency`. "
+        "When efficiency is blank, `overall_score` falls back to the detection "
+        "score. The CSV `score` column stays detection-only; `overall_score` is "
+        "the resource-aware value. This report's `Overall` column comes from "
+        "`overall_score` and its `Detection` column from `score`.",
+        "",
+        "### Statistical comparisons",
+        "",
+        "Vision rows are paired by `run_id` + `ask_id` (`run_id` + `prompt` for "
+        "planning). Descriptive statistics use every nonblank numeric value "
+        "for a model and metric; paired comparisons keep only matched IDs where "
+        "both models have that metric. Differences are `model_a - model_b`. "
+        "Confidence intervals are t-based at the requested level, paired "
+        "t-tests are two-sided, p-values receive a Holm correction across all "
+        "comparisons, `effect_dz` is Cohen's dz, and win/tie/loss counts use "
+        "strictly positive, equal, and negative differences. The statistical "
+        "`score` metric is detection-only, not resource-aware `overall_score`.",
+        "",
+        "The plot confidence intervals use a normal approximation "
+        "(1.96 × SEM) over rows.",
         "",
     ])
     with open(path, "w") as handle:
@@ -1011,8 +1454,11 @@ def main(argv=None):
 
     images = [
         ("Mean overall score", "mean_score.png"),
-        ("Detection-only score", "detection_score.png"),
+        ("Detection performance", "detection_score.png"),
         ("Resource efficiency", "resource_efficiency.png"),
+        ("Mean resource usage by pipeline", "resource_usage_by_pipeline.png"),
+        ("Resource usage by pipeline configuration",
+         "resource_usage_by_config.png"),
         ("Target-visibility accuracy", "visible_accuracy.png"),
         ("Distance MAE", "distance_mae.png"),
         ("Distance RMSE", "distance_rmse.png"),
@@ -1022,6 +1468,7 @@ def main(argv=None):
         ("Within-tolerance rates", "tolerance_rates.png"),
         ("Accuracy versus latency", "accuracy_vs_latency.png"),
         ("Stereo-net detector × depth matrix", "stereo_net_heatmaps.png"),
+        ("Most difficult objects to detect", "object_difficulty.png"),
         ("Per-object statistics by configuration", "per_object_heatmaps.png"),
         ("Per-scene score heatmap", "per_scene_score_heatmap.png"),
         ("Scene difficulty across configurations", "scene_difficulty.png"),
@@ -1030,13 +1477,19 @@ def main(argv=None):
               "Mean overall score by configuration", "score (0–1)", subtitle,
               fmt=lambda value: value_text(value, 3), higher_better=True)
     plot_hbar(os.path.join(output_dir, "detection_score.png"), configs,
-              "detection_score", "Detection-only score by configuration",
+              "detection_score", "Detection performance by configuration",
               "mean score before resource weighting", subtitle,
               fmt=lambda value: value_text(value, 3), higher_better=True)
     plot_hbar(os.path.join(output_dir, "resource_efficiency.png"), configs,
               "resource_efficiency", "Resource efficiency by configuration",
               "1.0 = lowest CPU/RAM/GPU usage in the matrix", subtitle,
               fmt=lambda value: value_text(value, 3), higher_better=True)
+    plot_resource_usage_by_pipeline(
+        os.path.join(output_dir, "resource_usage_by_pipeline.png"),
+        configs, subtitle)
+    plot_resource_usage_by_config(
+        os.path.join(output_dir, "resource_usage_by_config.png"),
+        configs, subtitle)
     plot_hbar(os.path.join(output_dir, "visible_accuracy.png"), configs,
               "visible", "Target-visibility accuracy by configuration",
               "share of rows with correct visibility", subtitle,
@@ -1070,6 +1523,9 @@ def main(argv=None):
                  configs, subtitle)
     plot_stereo_heatmaps(os.path.join(output_dir, "stereo_net_heatmaps.png"),
                          configs, subtitle)
+    plot_object_difficulty(
+        os.path.join(output_dir, "object_difficulty.png"),
+        object_summary, subtitle)
     plot_object_heatmaps(os.path.join(output_dir, "per_object_heatmaps.png"),
                          object_metrics, object_summary, configs, subtitle)
     plot_scene_heatmap(os.path.join(output_dir, "per_scene_score_heatmap.png"),
@@ -1101,7 +1557,8 @@ def main(argv=None):
         write_records_json(os.path.join(output_dir, "%s.json" % name), records)
 
     write_report(os.path.join(output_dir, "README.md"), configs, combined,
-                 images, subtitle, drilldown=drilldown)
+                 images, subtitle, drilldown=drilldown,
+                 object_summary=object_summary)
 
     print("Wrote %d matplotlib plots and metrics for %d configurations to %s"
           % (len(images), len(configs), output_dir))

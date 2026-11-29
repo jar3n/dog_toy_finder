@@ -2,9 +2,10 @@
 
 Each HTTP service owns one torch/model process. This module samples that process
 in the background so ``vision_eval`` can reset the counters before a matrix run
-and read a summary afterward. GPU process memory comes from ``nvidia-smi``; GPU
-utilization is device-wide because NVIDIA does not expose per-process percent
-utilization through the standard query API.
+and read a summary afterward. CPU usage is normalized to 0–100% of total logical
+CPU capacity, so one fully busy core on a 16-core host reads 6.25%. GPU process
+memory comes from ``nvidia-smi``; GPU utilization is device-wide because NVIDIA
+does not expose per-process percent utilization through the standard query API.
 """
 
 import os
@@ -55,6 +56,8 @@ class ProcessMetrics:
         self.interval_s = float(interval_s)
         self.gpu_interval_s = float(gpu_interval_s)
         self.pid = os.getpid()
+        self.cpu_count = (psutil.cpu_count(logical=True) if psutil else None) \
+            or os.cpu_count() or 1
         self._process = psutil.Process(self.pid) if psutil else None
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -106,6 +109,7 @@ class ProcessMetrics:
             "samples": len(samples),
             "duration_s": round(time.monotonic() - started_at, 3),
             "cpu": {
+                "logical_cpus": self.cpu_count,
                 "percent_avg": _mean(cpu),
                 "percent_peak": _peak(cpu),
                 "percent_current": _latest(cpu),
@@ -149,7 +153,9 @@ class ProcessMetrics:
         memory = process.memory_info()
         sample = {
             "time_s": round(now - (self._started_at or now), 3),
-            "cpu_percent": process.cpu_percent(None),
+            # psutil reports percent of one logical CPU and can exceed 100;
+            # divide by core count so 100 means all logical CPUs are busy.
+            "cpu_percent": process.cpu_percent(None) / self.cpu_count,
             "ram_rss_mb": memory.rss / (1024.0 * 1024.0),
             "ram_vms_mb": memory.vms / (1024.0 * 1024.0),
             "ram_percent": process.memory_percent(),
