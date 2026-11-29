@@ -146,6 +146,10 @@ ros2 topic hz /imu/data
 ros2 topic hz /stereo/disparity
 ros2 topic echo /odometry/filtered --once
 ros2 run tf2_ros tf2_echo odom base_link
+ros2 run tf2_ros tf2_echo base_link imu_link
+ros2 run tf2_ros tf2_echo base_link left_camera_optical_frame
+ros2 run tf2_ros tf2_echo base_link right_camera_optical_frame
+ros2 run tf2_ros tf2_echo base_link ir_sensor_frame
 ```
 
 ## 9. Common issues

@@ -150,7 +150,10 @@ How to hold the sheet:
 - The angle signs are camera-relative too: yaw rotates about the image-vertical
   axis (`+` = right edge farther from the cameras) and pitch tilts about the
   image-horizontal axis (`+` = top edge farther). Offsets move the sheet centre
-  within the camera image plane.
+  within the camera image plane. This calibration frame is local to the stereo
+  pair; the mounting of that pair on the robot is published separately by
+  `robot.launch.py` as `base_link -> left_camera_optical_frame` and
+  `base_link -> right_camera_optical_frame`.
 
   The table is grouped: a distance sweep at neutral pose, an angle sweep at
   1.0 m covering all four yaw/pitch sign combinations, then an offset sweep

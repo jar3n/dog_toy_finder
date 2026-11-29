@@ -33,8 +33,9 @@ separately:
 Vision contributes only while a result is fresh: a `/vision/result` with a
 non-`none` `obstacle_ahead` marks a 5x5 cell block at `vision_obstacle_range`
 (default 0.8 m) ahead, and expires after `vision_timeout` (default 5 s). IR
-marks a 3x3 block at `obstacle_range` (default 0.25 m). When both sensors
-report an obstacle at the same time, the near and far regions are both marked
+marks a 3x3 block at `obstacle_range` (default 0.17 m). That default is the
+IR sensor's 0.12 m mounting offset from `base_link` plus its ~0.05 m detection
+reach. When both sensors report an obstacle at the same time, the near and far regions are both marked
 `85` so the fusion is visible. The map is published at 1 Hz; vision can be
 disabled with `use_vision:=false`.
 
@@ -64,7 +65,7 @@ memory.
 | `resolution` | `0.05` | metres per cell |
 | `width`, `height` | `200`, `200` | grid size in cells |
 | `origin_x`, `origin_y` | `-5.0`, `-5.0` | world position of cell (0, 0) |
-| `obstacle_range` | `0.25` | IR obstacle distance ahead (m) |
+| `obstacle_range` | `0.17` | IR obstacle distance ahead of `base_link` (m): 0.12 m sensor mount + 0.05 m detection reach |
 | `vision_obstacle_range` | `0.8` | vision detector obstacle distance ahead (m) |
 | `vision_timeout` | `5.0` | seconds a vision result stays fresh (`0` = never expires) |
 | `use_vision` | `true` | subscribe to `/vision/result` |

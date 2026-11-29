@@ -664,7 +664,10 @@ needed) live in `tests_e2e/`:
   within range it brakes and blocks forward commands. Reverse is only allowed
   in small steps (about 4 cm per step by default), with a brake pause between
   steps where a turn-in-place is allowed so the robot can back away and turn
-  around. There is no unrestricted reverse. This works without Wi-Fi.
+  around. There is no unrestricted reverse. This works without Wi-Fi. The
+  sensor is set to roughly 5 cm of reach in front of its mount, which is 0.12 m
+  ahead of `base_link`; the map therefore marks IR obstacles at 0.17 m ahead of
+  the frame origin.
   Configure it with `CMD_VEL_IR_REFLEX`,
   `CMD_VEL_IR_REFLEX_REVERSE_STEPS`,
   `CMD_VEL_IR_REFLEX_REVERSE_SPEED_M_S`,

@@ -149,7 +149,8 @@ must become reliable too, or the two will not connect.
 
 - The robot has no arm/gripper, so ROSA has no grasping tool.
 - There is no URDF, `robot_state_publisher`, or Gazebo simulation package; TF
-  currently covers `odom -> base_link`, not the individual wheel joints.
+  covers `odom -> base_link` plus static IMU, camera optical, and IR sensor
+  mounts, but not the individual wheel joints.
 
 ## Related firmware
 

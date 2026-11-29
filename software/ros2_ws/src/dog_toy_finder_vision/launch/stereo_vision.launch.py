@@ -45,6 +45,11 @@ capture size is 320x240 because at 640x480 each colour frame is ~900 KB and the
 host's DDS socket buffers drop enough of them to stall the point cloud. If you
 raise width/height in the YAML, scale both eyes' intrinsics with them.
 
+The image frame IDs are the defaults in ``stereo_camera_node``:
+``left_camera_optical_frame`` and ``right_camera_optical_frame``.
+``dog_toy_finder_bringup`` publishes matching static mounts from ``base_link``;
+start bringup whenever TF consumers or point-cloud tools are in use.
+
 ``calibration_file`` may point at the JSON written by
 ``scripts/calibrate_stereo.py``. When set, ``stereo_camera_node`` publishes the
 solved per-eye K/D/R/P matrices instead of assuming one shared K and identity

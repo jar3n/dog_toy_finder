@@ -5,8 +5,11 @@ simple debounce filter. `ir_obstacle_ros.c` / `ir_obstacle_ros.h` publish the
 result as `std_msgs/msg/Bool` on `/ir_obstacle/detected`.
 
 The KS0051 is an infrared proximity sensor with an adjustable range of 2-40 cm.
-It outputs a TTL signal (active high by default) when an obstacle is detected
-and has an enable (EN) line. See the [module documentation](https://docs.keyestudio.com/projects/KS0051/en/latest/docs/KS0051.html).
+On this robot it is set to about 5 cm: the Bool becomes true when an obstacle is
+within roughly 5 cm in front of the sensor. The sensor is mounted 0.12 m ahead
+of `base_link`, so the mapper treats a hit as an obstacle about 0.17 m ahead of
+the robot frame origin. It outputs a TTL signal (active high by default) when
+an obstacle is detected and has an enable (EN) line. See the [module documentation](https://docs.keyestudio.com/projects/KS0051/en/latest/docs/KS0051.html).
 
 ## Wiring
 

@@ -61,7 +61,9 @@ class OccupancyMapper(Node):
         self.declare_parameter("height", 200)            # cells
         self.declare_parameter("origin_x", -5.0)        # m
         self.declare_parameter("origin_y", -5.0)        # m
-        self.declare_parameter("obstacle_range", 0.25)  # m ahead when IR fires
+        # A hit is 0.12 m ahead of base_link at the sensor plus its ~0.05 m
+        # detection reach, so mark the obstacle about 0.17 m ahead.
+        self.declare_parameter("obstacle_range", 0.17)  # m ahead when IR fires
         self.declare_parameter("vision_obstacle_range", 0.8)  # m ahead for vision pipeline obstacles
         self.declare_parameter("vision_timeout", 5.0)   # s a vision result stays fresh
         self.declare_parameter("publish_period", 1.0)   # s

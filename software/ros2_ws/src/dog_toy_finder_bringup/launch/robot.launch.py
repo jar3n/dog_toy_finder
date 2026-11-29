@@ -2,7 +2,8 @@
 
 Starts:
   * dog_toy_finder_odometry: /joint_states -> /wheel/odom
-  * a static base_link -> imu_link transform for the BNO055 mounting
+  * static base_link -> imu_link, camera optical, and IR sensor transforms for
+    the measured sensor mounts
   * robot_localization EKF: /wheel/odom + /imu/data -> /odometry/filtered
   * dog_toy_finder_motion cmd_vel_mux: /cmd_vel_auto + /cmd_vel_manual ->
     /cmd_vel, with manual priority and non-zero motion gated on fresh EKF data
@@ -28,19 +29,116 @@ Common overrides:
     ... health_imu_timeout:=1.0 health_left_camera_timeout:=5.0
     ... cmd_vel_mux:=false        # only when an external mux owns /cmd_vel
     ... cmd_vel_manual_timeout:=0.5 cmd_vel_release_timeout:=0.5
+    ... camera_forward_offset:=0.12 camera_baseline:=0.0496
+    ... camera_above_imu:=0.045 ir_below_imu:=0.0075
 
 All launch arguments (bringup, stereo, vision, mapping, web map, and the ROSA
 environment) are collected in `scripts/full_system_eval.conf` for full-system
 evaluation runs; `scripts/launch_all.sh` reads that file.
 """
 
+import math
+
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
+
+
+# ROS optical frames have x right in the image, y down, and z along the optical
+# axis. base_link has x forward, y left, and z up, so an un-tilted eye mounted
+# on the robot has this orientation (equivalent to (0.5, -0.5, 0.5, -0.5)).
+CAMERA_OPTICAL_QUATERNION = (-0.5, 0.5, -0.5, 0.5)
+
+
+def _arg(context, name):
+    """Resolve a launch argument to text."""
+    return LaunchConfiguration(name).perform(context)
+
+
+def _float_arg(context, name):
+    """Resolve a launch argument to a finite float."""
+    value = float(_arg(context, name))
+    if not math.isfinite(value):
+        raise ValueError("launch argument %s must be finite" % name)
+    return value
+
+
+def _static_transform(name, x, y, z, child_frame, quaternion=None,
+                      roll=0.0, pitch=0.0, yaw=0.0):
+    """Build one base_link -> sensor static transform publisher."""
+    arguments = [
+        "--x", str(x),
+        "--y", str(y),
+        "--z", str(z),
+    ]
+    if quaternion is None:
+        arguments.extend([
+            "--roll", str(roll),
+            "--pitch", str(pitch),
+            "--yaw", str(yaw),
+        ])
+    else:
+        qx, qy, qz, qw = quaternion
+        arguments.extend([
+            "--qx", str(qx),
+            "--qy", str(qy),
+            "--qz", str(qz),
+            "--qw", str(qw),
+        ])
+    arguments.extend([
+        "--frame-id", "base_link",
+        "--child-frame-id", child_frame,
+    ])
+    return Node(
+        package="tf2_ros",
+        executable="static_transform_publisher",
+        name=name,
+        output="screen",
+        arguments=arguments,
+        parameters=[{"use_sim_time": ParameterValue(
+            LaunchConfiguration("use_sim_time"), value_type=bool)}],
+    )
+
+
+def _sensor_mount_nodes(context):
+    """Publish the measured sensor mounts after launch args are resolved."""
+    imu_x = _float_arg(context, "imu_x")
+    imu_y = _float_arg(context, "imu_y")
+    imu_z = _float_arg(context, "imu_z")
+    camera_forward = _float_arg(context, "camera_forward_offset")
+    camera_above_imu = _float_arg(context, "camera_above_imu")
+    baseline = _float_arg(context, "camera_baseline")
+    ir_forward = _float_arg(context, "ir_forward_offset")
+    ir_below_imu = _float_arg(context, "ir_below_imu")
+    if baseline < 0.0:
+        raise ValueError("camera_baseline must be non-negative")
+
+    # +y is robot-left, so the left eye sits at +baseline/2 and the right eye
+    # at -baseline/2. The eyes share one optical orientation after rectification.
+    camera_z = imu_z + camera_above_imu
+    ir_z = imu_z - ir_below_imu
+    return [
+        _static_transform(
+            "imu_mount", imu_x, imu_y, imu_z, "imu_link",
+            roll=_float_arg(context, "imu_roll"), yaw=_float_arg(context, "imu_yaw"),
+        ),
+        _static_transform(
+            "left_camera_mount", camera_forward, baseline / 2.0, camera_z,
+            "left_camera_optical_frame", quaternion=CAMERA_OPTICAL_QUATERNION,
+        ),
+        _static_transform(
+            "right_camera_mount", camera_forward, -baseline / 2.0, camera_z,
+            "right_camera_optical_frame", quaternion=CAMERA_OPTICAL_QUATERNION,
+        ),
+        _static_transform(
+            "ir_sensor_mount", ir_forward, 0.0, ir_z, "ir_sensor_frame",
+            quaternion=CAMERA_OPTICAL_QUATERNION,
+        ),
+    ]
 
 
 def generate_launch_description() -> LaunchDescription:
@@ -136,6 +234,32 @@ def generate_launch_description() -> LaunchDescription:
                 default_value="0.0",
                 description="IMU yaw mounting angle in radians",
             ),
+            DeclareLaunchArgument(
+                "camera_forward_offset",
+                default_value="0.12",
+                description="Camera midpoint x offset from base_link in metres",
+            ),
+            DeclareLaunchArgument(
+                "camera_above_imu",
+                default_value="0.045",
+                description="Camera optical centre height above the IMU in metres",
+            ),
+            DeclareLaunchArgument(
+                "camera_baseline",
+                default_value="0.0496",
+                description="Stereo optical centre separation in metres; "
+                            "must match camera.baseline_m in the vision YAML",
+            ),
+            DeclareLaunchArgument(
+                "ir_forward_offset",
+                default_value="0.12",
+                description="IR sensor x offset from base_link in metres",
+            ),
+            DeclareLaunchArgument(
+                "ir_below_imu",
+                default_value="0.0075",
+                description="IR sensor distance below the IMU in metres",
+            ),
             # Health-monitor heartbeat timeouts, forwarded to the
             # dog_toy_finder_diagnostics node below.
             DeclareLaunchArgument(
@@ -199,31 +323,9 @@ def generate_launch_description() -> LaunchDescription:
                     },
                 ],
             ),
-            Node(
-                package="tf2_ros",
-                executable="static_transform_publisher",
-                name="imu_mount",
-                output="screen",
-                arguments=[
-                    "--x",
-                    LaunchConfiguration("imu_x"),
-                    "--y",
-                    LaunchConfiguration("imu_y"),
-                    "--z",
-                    LaunchConfiguration("imu_z"),
-                    "--roll",
-                    LaunchConfiguration("imu_roll"),
-                    "--pitch",
-                    "0",
-                    "--yaw",
-                    LaunchConfiguration("imu_yaw"),
-                    "--frame-id",
-                    "base_link",
-                    "--child-frame-id",
-                    "imu_link",
-                ],
-                parameters=[{"use_sim_time": ParameterValue(use_sim_time, value_type=bool)}],
-            ),
+            # Derived mounts need resolved launch args: camera/IR heights are
+            # measured relative to the IMU, and eye offsets use half the baseline.
+            OpaqueFunction(function=_sensor_mount_nodes),
             Node(
                 package="robot_localization",
                 executable="ekf_node",

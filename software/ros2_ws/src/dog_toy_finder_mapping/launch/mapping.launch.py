@@ -15,7 +15,7 @@ def generate_launch_description():
         DeclareLaunchArgument("height", default_value="200"),
         DeclareLaunchArgument("origin_x", default_value="-5.0"),
         DeclareLaunchArgument("origin_y", default_value="-5.0"),
-        DeclareLaunchArgument("obstacle_range", default_value="0.25"),
+        DeclareLaunchArgument("obstacle_range", default_value="0.17"),
         DeclareLaunchArgument("publish_period", default_value="1.0"),
         DeclareLaunchArgument("ir_topic", default_value="/ir_obstacle/detected"),
         DeclareLaunchArgument("use_vision", default_value="true"),
