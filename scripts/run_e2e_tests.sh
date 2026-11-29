@@ -8,8 +8,8 @@
 #   ./scripts/run_e2e_tests.sh note_found homing distance
 #
 # The tests use a fake robot (integrates /cmd_vel_auto into /odometry/filtered)
-# and scripted fake vision, so no hardware, cameras, or vision model are needed. The
-# full suite takes several minutes (ROSA 'all'/'multi' drive 3 loops).
+# and scripted fake vision, so no hardware, cameras, or vision model are needed.
+# The full suite takes several minutes.
 
 set -euo pipefail
 
@@ -17,7 +17,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TESTS=("$@")
 if [ ${#TESTS[@]} -eq 0 ]; then
     TESTS=(note_found homing distance notfound findall multitarget
-           rosa_one rosa_all rosa_multi)
+           rosa_scan rosa_multi rosa_none)
 fi
 
 run_one() {
@@ -35,7 +35,7 @@ run_one() {
                 bash -lc "source /opt/ros/humble/setup.bash;
                           source install/setup.bash;
                           SCENARIO=$name timeout 300 python3 -u /workspace/tests_e2e/search_workflows.py" ;;
-        rosa_one|rosa_all|rosa_multi)
+        rosa_scan|rosa_multi|rosa_none)
             local mode="${name#rosa_}"
             docker run --rm --network host -v "$REPO_ROOT":/workspace \
                 -w /workspace/software/ros2_ws docker-ros2:latest \

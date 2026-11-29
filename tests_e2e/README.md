@@ -1,10 +1,13 @@
 # End-to-end search workflow tests
 
-These run the real search nodes (`autonomous_search`, `toy_search`)
-and the ROSA `run_search` tool against a **fake robot** and **scripted fake
-vision**, so no hardware, cameras, or vision pipeline are needed. The fake robot
-integrates `/cmd_vel_auto` (the Mover input) into `/odometry/filtered`; the
-fake vision answers `/vision/ask` from a script.
+These run the deterministic search nodes (`autonomous_search`, `toy_search`)
+and the ROSA `scan` / `go_to_frontier()` workflow (footprint-safe,
+D* Lite approach that may cross unmapped cells, aim, and a post-move vision
+heading check) against a
+**fake robot**, **fake `/map`**,
+and **scripted fake vision**, so no hardware, cameras, or vision pipeline are
+needed. The fake robot integrates `/cmd_vel_auto` (the Mover input) into
+`/odometry/filtered`; the fake vision answers `/vision/ask` from a script.
 
 ## Run everything
 
@@ -20,8 +23,9 @@ Or one scenario at a time:
 ./scripts/run_e2e_tests.sh note_found homing
 ```
 
-The full suite takes several minutes; `rosa_all` / `rosa_multi` drive the
-full 3-loop search and take ~2 minutes each.
+The full suite takes several minutes. The ROSA scenarios use one or two
+eight-stop 360-degree scans; the no-toy case calls `go_to_frontier()` between
+them, so they are much shorter than the multi-loop deterministic searches.
 
 Manual equivalent (one scenario):
 
@@ -43,13 +47,14 @@ docker run --rm --network host -v .:/workspace \
 | `notfound` | Toy never appears: full 4-side coverage, `found=False` |
 | `findall` | Two distinct toys found; keeps sweeping (no early exit); exactly two CSV found rows |
 | `multitarget` | `target="red ball,blue bone"`: only the visible kind is found, labelled correctly |
-| `rosa_one` | ROSA `run_search(target, "one")` stops at the first toy |
-| `rosa_all` | ROSA `run_search(target, "all")` finds both scripted toys |
-| `rosa_multi` | ROSA `run_search("red ball,blue bone", "all")`: both kinds asked, visible one labelled |
+| `rosa_scan` | ROSA `scan("green ball")` takes eight stereo-pair stops, approaches the toy, aims, and confirms heading with a ninth vision check |
+| `rosa_multi` | ROSA `scan("red ball,blue bone")` keeps the visible toy's label, aims, and confirms heading |
+| `rosa_none` | Nothing visible in `scan()`; `go_to_frontier()` drives to a footprint-safe `/map` frontier approach point, then a second scan still does not aim |
 
 Each scenario prints `PASS`/`FAIL` per check and exits non-zero on failure.
-CSV artifacts land in the container's `/tmp/search_e2e_<scenario>.csv` and
-`/tmp/rosa_search_<timestamp>.csv` (gone with the container).
+Deterministic-search CSV artifacts land in the container's
+`/tmp/search_e2e_<scenario>.csv`; the ROSA scan scenarios keep all toy
+state in memory and write no CSV (gone with the container).
 
 How to add a scenario: copy an entry in `search_workflows.py`'s `SCENARIOS`
 (with `FakeVision` answers or a `per_target` script), or extend

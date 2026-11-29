@@ -44,6 +44,9 @@ rosa_agent/memory/*.db
 # Generated evaluation data (keep the vision/ and planning/ folders)
 data/vision/*
 data/planning/*
+# Runtime occupancy-map snapshots
+data/maps/*
+!data/maps/.gitkeep
 !data/vision/.gitkeep
 !data/vision/pilot_captures/
 data/vision/pilot_captures/*

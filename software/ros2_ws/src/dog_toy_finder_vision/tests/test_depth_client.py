@@ -46,7 +46,8 @@ class ConfigureTests(unittest.TestCase):
         self.config["stereo-net"]["service_url"] = "http://host:5007"
 
     def test_posts_selected_backend_and_sampling_settings(self):
-        payload = {"ok": True, "configured": True, "model": "lite_any_stereo"}
+        payload = {"ok": True, "configured": True,
+                   "model": "fast_foundation_stereo"}
         with mock.patch.object(depth_client.urllib.request, "urlopen",
                                return_value=_Response(payload)) as urlopen:
             status = depth_client.configure(self.config)
@@ -54,8 +55,8 @@ class ConfigureTests(unittest.TestCase):
         self.assertEqual(request.full_url, "http://host:5007/configure")
         self.assertEqual(request.method, "POST")
         body = json.loads(request.data.decode("utf-8"))
-        self.assertEqual(body["model"], "lite_any_stereo")
-        self.assertEqual(body["name"], "lite_any_stereo")
+        self.assertEqual(body["model"], "fast_foundation_stereo")
+        self.assertEqual(body["name"], "fast_foundation_stereo")
         self.assertEqual(body["max_disp"], 192)
         self.assertTrue(status["ok"])
 

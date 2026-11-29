@@ -27,7 +27,8 @@ separately:
 | `0` | free floor | white |
 | `60` | toy (occupied space) | green |
 | `70` | vision only | blue |
-| `85` | both IR and vision | orange |
+| `75` | depth map only | purple |
+| `85` | two or more sensors agree | orange |
 | `100` | IR only | red |
 
 Vision contributes only while a result is fresh: a `/vision/result` with a
@@ -38,6 +39,55 @@ IR sensor's 0.12 m mounting offset from `base_link` plus its ~0.05 m detection
 reach. When both sensors report an obstacle at the same time, the near and far regions are both marked
 `85` so the fusion is visible. The map is published at 1 Hz; vision can be
 disabled with `use_vision:=false`.
+
+### Depth-map layer
+
+`vision_node` includes a compact `depth_map` in each `/vision/result`. It comes
+from the `stereo_msgs/DisparityImage` produced from the same rectified pair the
+vision pipeline just processed. The mapper back-projects those samples along
+ground-plane rays: cells before a valid depth become free (`0`), cells at the
+hit become depth-occupied (`75`), and depth cells that agree with IR or vision
+become `85`. Observed pixels with no usable depth clear stale depth cells in
+that field of view.
+
+Each new depth map **replaces** the depth-derived cells in its field of view
+instead of OR-ing them into the old map. A later scan with an overlapping field
+of view therefore cannot stack stale occupied/free cells or amplify disparity
+noise; cells outside the new field of view keep their earlier depth state. The
+map's pose is taken from the odometry sample nearest the disparity stamp
+(`depth_map_pose_tolerance`, default 0.30 s). Disable the layer with
+`use_depth_map:=false`.
+
+### Persistent map storage
+
+The mapper keeps the source grid and one mask per obstacle source, not just the
+composed `/map` values. That state is written atomically to `map_file`
+(default `data/maps/occupancy_map.npz`) every `save_period` seconds and once
+more on shutdown. On startup a saved map with matching resolution, size, and
+origin is restored so exploration continues where it left off; a missing,
+corrupt, or incompatible file is reported and the mapper starts fresh. Saved
+maps from before the depth layer (version 1) still load and start with empty
+depth masks. Set
+`load_on_start:=false` to ignore an existing file, `map_file:=""` to disable
+storage, or `save_period:=0` to save only on shutdown.
+
+To start a rerun with an empty map, launch with `reset_map:=true`:
+
+```bash
+ros2 launch dog_toy_finder_mapping mapping.launch.py reset_map:=true
+```
+
+That deletes the saved snapshot and its stale `.tmp` file before startup, then
+writes a fresh empty snapshot so later restarts continue from the new run. The
+default is `false`, so ordinary restarts keep the map. With the full-system
+helper, set `RESET_MAP=true` (or edit `scripts/full_system_eval.conf`) before
+running `./scripts/launch_all.sh`.
+
+ROSA's `go_to_frontier()` tool reads `/map`: free cells next to unknown cells
+are frontiers for exploration. `scan()` also reads it so positive occupancy
+cells are avoided when it plans an approach route. The map is an exploration
+aid, not the sole collision sensor; the Pico IR reflex still brakes and aborts
+motion in an emergency.
 
 `/detected_toys` is a separate `geometry_msgs/PoseArray` layer. When a vision
 pipeline answer has `target_visible: true`, the mapper uses its numeric
@@ -69,13 +119,29 @@ memory.
 | `vision_obstacle_range` | `0.8` | vision detector obstacle distance ahead (m) |
 | `vision_timeout` | `5.0` | seconds a vision result stays fresh (`0` = never expires) |
 | `use_vision` | `true` | subscribe to `/vision/result` |
+| `use_depth_map` | `true` | consume the `depth_map` payload on `/vision/result` |
+| `depth_map_pose_tolerance` | `0.30` | maximum stamp difference when choosing the map pose (s) |
+| `depth_map_occupied_radius` | `0` | cells around each depth hit marked occupied (0 = single cell) |
+| `depth_map_min_range` | `0.12` | ignore depth samples closer than this (m) |
+| `pose_history` | `512` | odometry samples retained for stamp matching |
 | `ir_topic` | `/ir_obstacle/detected` | IR obstacle Bool topic |
+| `map_file` | `data/maps/occupancy_map.npz` | atomic map snapshot path (empty disables storage) |
+| `save_period` | `10.0` | seconds between saves (`0` saves only on shutdown) |
+| `load_on_start` | `true` | restore a matching saved map at startup |
+| `reset_map` | `false` | delete the saved map at startup and begin a fresh run |
 | `publish_period` | `1.0` | seconds between `/map` publishes |
 | `toy_forward_distance` | `0.6` | fallback toy distance ahead when no detector gives one (m) |
 | `toy_max_distance` | `5.0` | clamp for vision detector distance estimates (m) |
 | `toy_merge_radius` | `0.15` | toys within this distance are treated as the same toy (m) |
 | `toy_occupancy_radius` | `1` | cells marked around each toy (1 = 3x3) |
 | `toy_max_count` | `500` | maximum stored toy markers |
+
+The update and storage logic is pure Python, so it can be checked without a ROS
+graph:
+
+```bash
+python3 -m unittest discover -s tests -p 'test_*.py'
+```
 
 ## View the map
 

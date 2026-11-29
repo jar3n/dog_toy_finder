@@ -18,7 +18,7 @@ import threading
 
 import rclpy
 from geometry_msgs.msg import Twist
-from nav_msgs.msg import Odometry
+from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import Bool, String
@@ -63,12 +63,52 @@ class FakeRobot(Node):
         self.ir_pub.publish(Bool())
 
 
+class FakeMap(Node):
+    """Publishes a small known-free corridor with unknown edges on /map."""
+
+    RESOLUTION = 0.05
+    WIDTH = 200
+    HEIGHT = 200
+    ORIGIN = -5.0
+
+    def __init__(self, node_name="fake_map"):
+        super().__init__(node_name)
+        self.pub = self.create_publisher(
+            OccupancyGrid, "/map", qos_profile_sensor_data)
+        self.timer = self.create_timer(0.2, self.publish)
+
+    def _cell(self, x, y):
+        col = int((x - self.ORIGIN) / self.RESOLUTION)
+        row = int((y - self.ORIGIN) / self.RESOLUTION)
+        return row, col
+
+    def publish(self):
+        msg = OccupancyGrid()
+        msg.header.frame_id = "odom"
+        msg.info.resolution = self.RESOLUTION
+        msg.info.width = self.WIDTH
+        msg.info.height = self.HEIGHT
+        msg.info.origin.position.x = self.ORIGIN
+        msg.info.origin.position.y = self.ORIGIN
+        data = [-1] * (self.WIDTH * self.HEIGHT)
+        for x_step in range(-10, 45):
+            x = x_step * self.RESOLUTION
+            for y_step in range(-8, 13):
+                y = y_step * self.RESOLUTION
+                row, col = self._cell(x, y)
+                if 0 <= row < self.HEIGHT and 0 <= col < self.WIDTH:
+                    data[row * self.WIDTH + col] = 0
+        msg.data = data
+        self.pub.publish(msg)
+
+
 class FakeVision(Node):
     """Answers /vision/ask from a scripted list, echoing the target."""
 
     def __init__(self, answers, node_name="fake_vision"):
         super().__init__(node_name)
         self.answers = list(answers)
+        self.count = 0
         self.result_pub = self.create_publisher(String, "/vision/result", 10)
         self.create_subscription(String, "/vision/ask", self.on_ask,
                                  qos_profile_sensor_data)
@@ -78,6 +118,7 @@ class FakeVision(Node):
             req = json.loads(msg.data)
         except (json.JSONDecodeError, TypeError):
             req = {}
+        self.count += 1
         answer = (self.answers.pop(0) if len(self.answers) > 1
                   else dict(self.answers[-1]))
         result = {"id": req.get("id", "fake"), "target": req.get("target", ""),
@@ -99,6 +140,7 @@ class FakeVisionPerTarget(FakeVision):
     def on_ask(self, msg):
         req = json.loads(msg.data)
         target = req.get("target", "")
+        self.count += 1
         self.counts[target] = self.counts.get(target, 0) + 1
         script = self.per_target.get(target, [{}])
         idx = self.counts[target] - 1

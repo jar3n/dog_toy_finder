@@ -53,7 +53,7 @@ class ConfigureTests(unittest.TestCase):
         self.config["open_vocab"]["service_url"] = "http://host:5006"
 
     def test_posts_selected_backend_and_thresholds(self):
-        payload = {"ok": True, "configured": True, "detector": "yolo_world"}
+        payload = {"ok": True, "configured": True, "detector": "grounding_dino"}
         with mock.patch.object(yolo_client.urllib.request, "urlopen",
                                return_value=_Response(payload)) as urlopen:
             status = yolo_client.configure(self.config)
@@ -61,8 +61,8 @@ class ConfigureTests(unittest.TestCase):
         self.assertEqual(request.full_url, "http://host:5006/configure")
         self.assertEqual(request.method, "POST")
         body = json.loads(request.data.decode("utf-8"))
-        self.assertEqual(body["detector"], "yolo_world")
-        self.assertEqual(body["name"], "yolov8s-world")
+        self.assertEqual(body["detector"], "grounding_dino")
+        self.assertEqual(body["name"], "grounding-dino-tiny")
         self.assertIn("confidence_threshold", body)
         self.assertIn("max_detections", body)
         self.assertTrue(status["ok"])

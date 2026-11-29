@@ -107,10 +107,10 @@ class TargetClassTests(unittest.TestCase):
         self.assertEqual(open_vocab_stereo.model_name(config, "live-world"),
                          "live-world")
         self.assertEqual(open_vocab_stereo.model_name(config),
-                         "yolov8s-world")
+                         "grounding-dino-tiny")
         config["open_vocab"]["name"] = ""
         self.assertEqual(open_vocab_stereo.model_name(config),
-                         "yolov8s-world")
+                         "grounding-dino-tiny")
 
 
 class TriangulationTests(unittest.TestCase):

@@ -32,9 +32,9 @@ class PipelineNameTests(unittest.TestCase):
             None, {"pipeline": "stereo-net"}, {})
         self.assertEqual(name, "stereo-net")
 
-    def test_default_is_triangulation(self):
+    def test_default_is_stereo_net(self):
         self.assertEqual(vision_pipelines.pipeline_name(None, {}, {}),
-                         "triangulation")
+                         "stereo-net")
 
     def test_names_are_normalised(self):
         self.assertEqual(vision_pipelines.pipeline_name(" TRIANGULATION ", {}, {}),

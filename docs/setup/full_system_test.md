@@ -134,9 +134,11 @@ the ROSA environment) live in
 (two-eye detection and triangulation) or `stereo-net` (one-eye detection plus dense
 stereo depth; start both host services first) for the live `/vision/ask` node.
 The live pipeline can also be set with the top-level `pipeline` key in
-`vision_detectors.yaml`; the launch arg `pipeline:=...` wins over
-`VISION_PIPELINE`, which wins over the YAML key. Offline `vision_eval` instead
-runs the full model matrix by default; pass `vision_eval --pipeline NAME` to
+`vision_detectors.yaml`; the committed defaults select `stereo-net` with
+`grounding_dino` and `fast_foundation_stereo`. The launch arg `pipeline:=...`
+wins over `VISION_PIPELINE`, which wins over the YAML key. Offline
+`vision_eval` instead runs the full model matrix by default; pass
+`vision_eval --pipeline NAME` to
 evaluate one pipeline's matrix, or repeatable `--detector` / `--depth-model`
 flags to restrict it. `launch_all.sh` sources
 that file and passes each value to its launch file. Edit the file for a run,
@@ -187,7 +189,7 @@ ros2 launch dog_toy_finder_vision stereo_vision.launch.py \
     left_url:=http://esp32cam-left.local/capture \
     right_url:=http://esp32cam-right.local/capture \
     config_path:=/workspace/software/ros2_ws/src/dog_toy_finder_vision/config/vision_detectors.yaml \
-    pipeline:="triangulation"   # or set VISION_PIPELINE in the config file
+    pipeline:="stereo-net"      # or omit to use the committed defaults
 ```
 
 Check data flow:
@@ -292,12 +294,32 @@ cd /workspace
 
 ### 5.1 LLM (ROSA) planner
 
-ROSA can command both workflows with its `run_search` tool: mode `one` runs
-the single-toy evaluation search (stops when the toy is found) and mode `all`
-runs the find-all demo search. The vision node must be running first
-(see section 4), otherwise each vision check times out. The search writes
-`/tmp/rosa_search_<timestamp>.csv` and reports every toy found with its
-position.
+ROSA has exactly six tools: `forward`, `reverse`, `turn_left`, `turn_right`,
+`scan`, and `go_to_frontier`. For a find task the model extracts the named toy
+from the prompt and calls `scan(target)`, which spins the robot 360 degrees in
+eight 45-degree stops and takes a fresh stereo pair at each stop. Every capture
+records the toy's position and notes any object vision reports blocking the
+centre of the path. Obstacle positions are approximate because the vision
+answer names the blocker but does not measure its own range; ROSA places it a
+conservative 0.8 m ahead at capture time and merges it into the planning map. If
+it finds a toy, it follows an obstacle-free route toward it, aims at it, and
+asks vision for one fresh reading to report whether it is still heading toward
+the toy. If the check says no, the model calls `scan(target)` again to re-aim.
+If no match is visible, the model calls `go_to_frontier()` to drive to a safe
+frontier approach point near known-free and unknown cells on the mapping node's
+`/map`, then calls `scan(target)` again.
+Routes inflate mapped obstacles by the robot footprint (0.16 m wide, 0.18 m long
+by default, plus 0.03 m margin); unknown cells stay traversable but expensive,
+so the robot can start from an empty map and approach a toy seen before the area
+is mapped. Incremental D* Lite prefers known, open space and repairs the route
+as new cells are mapped, and the Pico IR reflex remains the final collision
+layer for obstacles the map does not yet describe.
+Vision processing, frontier planning, clearance-aware waypoint following, and
+hidden toy/obstacle state are handled behind those tools; there are no separate sensor, map,
+navigation, or failsafe tools. The vision node must be running first (see
+section 4), otherwise each stereo-pair check times out. Frontier exploration
+requires the mapping node from section 8; without `/map`, `go_to_frontier()`
+reports that it cannot explore.
 
 ```bash
 cd /workspace/software/rosa_agent
@@ -312,10 +334,12 @@ python3 -m rosa_agent --compare "llama3.2,mistral,qwen2.5" --prompt "Find the re
 python3 -m rosa_agent --output-csv "/workspace/data/planning/plan1/planning_trials.csv" --run-id "plan1"
 ```
 
-In the interactive session, ask for a search ("Search for the red ball and
-stop when you find it") or a demo find-all ("Find every red ball in the
-area"); the agent calls `run_search` with the matching mode. Approval gates
-the whole search, and Ctrl-C stops it.
+In the interactive session, ask for a find task ("Go find the green ball toy");
+the agent calls `scan("green ball")`, which reports its post-move vision heading
+check. If that scan finds nothing it calls `go_to_frontier()` followed by
+`scan("green ball")` again. Each tool call has its own approval, and Ctrl-C
+stops it. The prompt tells the model to stop when
+`go_to_frontier()` reports no frontier or no `/map`.
 
 For repeatable runs use the autonomous node (5.2). The toy-search harness
 (5.3) runs the same search loop through the experiments launch file, and the
@@ -596,7 +620,16 @@ replay order identical across pipelines.
 
 The occupancy mapper publishes `/map` (`nav_msgs/OccupancyGrid`),
 `/tracked_path` (`nav_msgs/Path`), and `/detected_toys`
-(`geometry_msgs/PoseArray`). Start the browser viewer:
+(`geometry_msgs/PoseArray`) and atomically saves the source grid to
+`data/maps/occupancy_map.npz` every 10 seconds and on shutdown. A matching saved
+map is restored on startup. **When moving the robot to a new environment,
+launch with `reset_map:=true`** (or set `RESET_MAP=true` in
+`scripts/full_system_eval.conf` before `launch_all.sh`); that deletes the saved
+snapshot and writes a new empty one so no stale map leaks into the new run.
+ROSA's `go_to_frontier()` reads `/map` to find the free-to-unknown boundary and
+can advance from an empty map; `scan()` reads it to plan routes around known
+obstacles that prefer mapped open space and can cross unmapped cells. Start the
+browser viewer:
 
 ```bash
 ros2 run dog_toy_finder_mapping map_webserver
@@ -613,13 +646,18 @@ The map distinguishes where each obstacle came from:
 |---|---|---|
 | red | `100` | IR only |
 | blue | `70` | vision only |
-| orange | `85` | both IR and vision |
+| purple | `75` | depth map only |
+| orange | `85` | two or more sensors agree |
 | green cells | `60` | occupied by a detected toy |
 | bright green sphere | `/detected_toys` pose | vision toy detection (vision pipeline answers fused by median) |
 | white floor | `0` | driven-through free space |
 
 Vision obstacles expire after `vision_timeout` (default 5 s), so blue/orange
-blocks reflect recent detector results rather than old ones. Toy cells are a
+blocks reflect recent detector results rather than old ones. The purple depth
+layer comes from the disparity map of the same rectified pair the vision answer
+used; each new map replaces the depth cells in its field of view instead of
+accumulating them, so overlapping scans do not stack stale depth noise. Disable
+it with `use_depth_map:=false`. Toy cells are a
 separate occupied value (`60`) so they stay visually distinct from obstacles
 and are never mistaken for an IR or vision detection. Toy spheres use the
 fused detectors' median `distance_m` as the distance ahead and the median
@@ -645,6 +683,7 @@ cd /workspace/software/ros2_ws/src/dog_toy_finder_planning && python3 -m unittes
 cd /workspace/software/ros2_ws/src/dog_toy_finder_motion && python3 -m unittest discover -s tests
 cd /workspace/software/ros2_ws/src/dog_toy_finder_data && python3 -m unittest discover -s tests
 cd /workspace/software/ros2_ws/src/dog_toy_finder_vision && python3 -m unittest discover -s tests
+cd /workspace/software/ros2_ws/src/dog_toy_finder_mapping && python3 -m unittest discover -s tests
 ```
 
 End-to-end search workflow tests (fake robot + scripted vision, no hardware
@@ -652,7 +691,8 @@ needed) live in `tests_e2e/`:
 
 ```bash
 ./scripts/run_e2e_tests.sh                 # everything (several minutes)
-./scripts/run_e2e_tests.sh note_found homing # just two scenarios
+./scripts/run_e2e_tests.sh note_found homing # two deterministic scenarios
+./scripts/run_e2e_tests.sh rosa_scan rosa_none # scan/frontier scenarios
 ```
 
 ## Notes
@@ -678,8 +718,8 @@ needed) live in `tests_e2e/`:
   messages and the watchdog stop to `/pico/log`
   (`ros2 topic echo /pico/log`) and publishes `/ir_obstacle/detected`, which
   the motion layer subscribes to. Forward moves and turns abort on that signal
-  and report it via `failsafe_hit()` / the ROSA `check_failsafe` tool, instead
-  of driving against the brake until the deadline.
+  and report it in the ROSA tool result instead of driving against the brake
+  until the deadline. ROSA has no separate failsafe tool.
 - Toy cells in `/map` are map memory for display; the local IR reflex is what
   prevents the robot from driving into an obstacle or toy. Do not rely on the
   map alone for collision avoidance.

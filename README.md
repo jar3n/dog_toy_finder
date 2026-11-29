@@ -100,10 +100,12 @@ Vision runs on the computer: the two ESP32-CAMs serve still frames over HTTP,
 `stereo_vision.launch.py` turns them into images, disparity and a point cloud,
 and `vision_node` answers `/vision/ask` requests from the planner, the search
 harness, or ROSA using the selected vision pipeline. Choose it with the launch
-arg `pipeline:=triangulation|stereo-net`, the `VISION_PIPELINE` environment variable,
-or the top-level `pipeline` key in `vision_detectors.yaml`. Both pipelines are
-implemented; `stereo-net` uses one-image detection plus dense-stereo depth so
-the two approaches can be compared. Vision answers report `distance_m` along
+arg `pipeline:=triangulation|stereo-net`, the `VISION_PIPELINE` environment
+variable, or the top-level `pipeline` key in `vision_detectors.yaml`. The
+committed default is `stereo-net` with Grounding DINO and Fast Foundation
+Stereo. Both pipelines are implemented; `stereo-net` uses one-image detection
+plus dense-stereo depth so the two approaches can be compared. Vision answers
+report `distance_m` along
 the optical axis, signed `center_offset_m` from the optical-axis center, and
 `lateral_bearing_deg` = `atan(center_offset_m / distance_m)` in degrees (positive
 = robot-left / ROS `+y`); no coarse side label is emitted or accepted. For

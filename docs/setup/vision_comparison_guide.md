@@ -133,7 +133,8 @@ Edit
 own copy). At minimum, set the calibrated `camera.left.fx/fy/cx/cy`,
 `camera.right.fx/fy/cx/cy`, `camera.baseline_m`, and the valid
 `camera.depth_min_m`/`depth_max_m`. The top-level `pipeline` key selects the
-vision pipeline for the live `/vision/ask` node (`triangulation` by default);
+vision pipeline for the live `/vision/ask` node (`stereo-net` by default, with
+`grounding_dino` and `fast_foundation_stereo` in the committed YAML);
 `open_vocab.detector` selects the host detector backend and `open_vocab.name` is
 the fallback model name recorded in results and trial CSVs. The
 `stereo-net.model` key selects the host depth backend; `stereo-net.service_url`,

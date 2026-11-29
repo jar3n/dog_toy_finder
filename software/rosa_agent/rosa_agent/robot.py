@@ -6,12 +6,18 @@ the tool descriptions stay readable and the ROS lifecycle lives in one place.
 """
 
 import threading
+import time
 
 import rclpy
+from nav_msgs.msg import OccupancyGrid
 from rclpy.executors import SingleThreadedExecutor
+from rclpy.qos import qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
 
 from dog_toy_finder_motion.mover import Mover
+
+MAP_TOPIC = "/map"
+MAP_TIMEOUT = 5.0
 
 
 class RobotSession:
@@ -26,6 +32,27 @@ class RobotSession:
         self.thread = threading.Thread(target=self.executor.spin, daemon=True)
         self.thread.start()
         self.waited = False
+        self._grid_lock = threading.Lock()
+        self._grid = None
+        self._grid_time = 0.0
+        self.grid_sub = self.create_subscription(
+            OccupancyGrid, MAP_TOPIC, self._on_grid, qos_profile_sensor_data
+        )
+
+    def _on_grid(self, msg: OccupancyGrid) -> None:
+        """Store the latest occupancy map for frontier and route planning."""
+        with self._grid_lock:
+            self._grid = msg
+            self._grid_time = time.time()
+
+    def grid(self):
+        """Return a recent /map occupancy grid, or None when mapping is absent."""
+        with self._grid_lock:
+            if self._grid is None:
+                return None
+            if time.time() - self._grid_time > MAP_TIMEOUT:
+                return None
+            return self._grid
 
     def ready(self, timeout: float = 8.0) -> bool:
         """Return true once fused odometry has arrived."""

@@ -316,6 +316,8 @@ class HostServiceTests(unittest.TestCase):
         self.assertAlmostEqual(right[0]["u"], 70.0, delta=1.0)
 
     def test_configure_endpoint_works_with_container_client(self):
+        # The fake loader is backend-agnostic; this checks the configure/status
+        # contract using the committed YAML defaults.
         with mock.patch.object(service.detectors, "load_detector",
                                return_value=("yolo_world", RedDotModel())):
             server = ThreadingHTTPServer(("127.0.0.1", 0), service.Handler)
@@ -328,13 +330,13 @@ class HostServiceTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"YOLO_SERVICE_URL": url}):
                 status = yolo_client.configure(config)
                 self.assertTrue(status["ok"])
-                self.assertEqual(status["detector"], "yolo_world")
-                self.assertEqual(status["model"], "yolov8s-world")
+                self.assertEqual(status["detector"], "grounding_dino")
+                self.assertEqual(status["model"], "grounding-dino-tiny")
                 left, right, name = yolo_client.detect(
                     base64.b64decode(_jpeg(90)),
                     base64.b64decode(_jpeg(70)),
                     ["red ball"], config)
-            self.assertEqual(name, "yolov8s-world")
+            self.assertEqual(name, "grounding-dino-tiny")
             self.assertAlmostEqual(left[0]["u"], 90.0, delta=1.0)
             self.assertAlmostEqual(right[0]["u"], 70.0, delta=1.0)
 

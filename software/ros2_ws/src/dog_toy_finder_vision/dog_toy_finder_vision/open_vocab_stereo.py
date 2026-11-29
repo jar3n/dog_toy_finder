@@ -41,7 +41,7 @@ def model_name(config, remote_name=None):
     configured = vision_config.get(config, "open_vocab", "name")
     if configured:
         return str(configured)
-    return "yolov8s-world"
+    return "grounding-dino-tiny"
 
 
 def target_classes(target):

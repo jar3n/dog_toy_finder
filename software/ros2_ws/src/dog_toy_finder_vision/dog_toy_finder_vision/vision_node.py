@@ -6,8 +6,10 @@ JPEGs, then return one answer entry with the object's location. The node reads
 range, and open-vocabulary detector settings.
 
 Subscribes  /stereo/{left,right}/image_rect_color  sensor_msgs/Image
+             /stereo/disparity                    stereo_msgs/DisparityImage
              /vision/ask                         std_msgs/String
-Publishes   /vision/result                       std_msgs/String (JSON)
+Publishes   /vision/result                       std_msgs/String (JSON,
+            including the compact depth map from the latest processed pair)
 
 Parameters
 ----------
@@ -17,6 +19,10 @@ yolo_service_url  : str   host detector service (empty = env / YAML / default)
 stereo_service_url: str   host dense-depth service (empty = env / YAML / default)
 left_rect_topic   : str   override the left rectified-color topic
 right_rect_topic : str   override the right rectified-color topic
+disparity_topic   : str   override /stereo/disparity for the depth map
+depth_map_stride  : int   downsample step for the depth map sent to mapping
+depth_map_block   : int   disparity median window half-size in source pixels
+depth_map_max_range: float maximum depth kept in the map payload (m)
 """
 
 import io
@@ -25,6 +31,7 @@ import os
 import queue
 import threading
 import time
+from collections import deque
 
 import rclpy
 from PIL import Image as PilImage
@@ -33,11 +40,14 @@ from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
+from stereo_msgs.msg import DisparityImage
 
-from . import depth_client, vision_config, vision_pipelines, yolo_client
+from . import depth_client, disparity_depth, vision_config, vision_pipelines, yolo_client
 
 RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results", "images")
 FRESH_PHOTO_TIMEOUT = 5.0
+FRESH_DEPTH_TIMEOUT = 1.0
+DEPTH_STAMP_TOLERANCE = 0.5  # s; cameras are not hardware-synchronised
 
 # Copied from a single pipeline answer to the top level of /vision/result for
 # the mapping and planning consumers that expect them there.
@@ -60,6 +70,10 @@ class VisionNode(Node):
         self.declare_parameter("stereo_service_url", "")
         self.declare_parameter("left_rect_topic", "")
         self.declare_parameter("right_rect_topic", "")
+        self.declare_parameter("disparity_topic", "/stereo/disparity")
+        self.declare_parameter("depth_map_stride", 8)
+        self.declare_parameter("depth_map_block", 4)
+        self.declare_parameter("depth_map_max_range", 5.0)
 
         self.config = vision_config.load_config(
             self.get_parameter("config_path").value or None)
@@ -76,9 +90,18 @@ class VisionNode(Node):
             vision_config.get(self.config, "camera", "left_rectified_topic")
         right_topic = self.get_parameter("right_rect_topic").value or \
             vision_config.get(self.config, "camera", "right_rectified_topic")
+        disparity_topic = str(
+            self.get_parameter("disparity_topic").value or "/stereo/disparity")
+        self.depth_map_stride = max(1, int(
+            self.get_parameter("depth_map_stride").value))
+        self.depth_map_block = max(1, int(
+            self.get_parameter("depth_map_block").value))
+        self.depth_map_max_range = float(
+            self.get_parameter("depth_map_max_range").value)
 
         self.lock = threading.Lock()
         self.latest = None          # (left_msg, right_msg)
+        self.disparity_history = deque(maxlen=16)
         self.questions = queue.Queue()
 
         self.result_pub = self.create_publisher(String, "/vision/result", 10)
@@ -86,6 +109,8 @@ class VisionNode(Node):
                                  qos_profile_sensor_data)
         self.create_subscription(Image, right_topic, self.on_right,
                                  qos_profile_sensor_data)
+        self.create_subscription(DisparityImage, disparity_topic,
+                                 self.on_disparity, qos_profile_sensor_data)
         self.create_subscription(String, "/vision/ask", self.on_ask, 10)
         threading.Thread(target=self.worker, daemon=True).start()
         os.makedirs(RESULTS, exist_ok=True)
@@ -119,6 +144,10 @@ class VisionNode(Node):
             else:
                 self.latest = (None, msg)
 
+    def on_disparity(self, msg):
+        with self.lock:
+            self.disparity_history.append(msg)
+
     def on_ask(self, msg):
         try:
             request = json.loads(msg.data)
@@ -139,6 +168,47 @@ class VisionNode(Node):
                 right_stamp = Time.from_msg(snap[1].header.stamp)
                 if left_stamp >= asked_at or right_stamp >= asked_at:
                     return snap
+            time.sleep(0.05)
+        return None
+
+    @staticmethod
+    def _stamp_seconds(msg):
+        try:
+            return Time.from_msg(msg.header.stamp).nanoseconds / 1e9
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    def fresh_disparity(self, left_msg, right_msg=None):
+        """Return the disparity measured from the pair vision just processed.
+
+        ``stereo_image_proc`` keeps the left image's stamp on its disparity
+        output. The two cameras are not hardware-synchronised, so a small stamp
+        tolerance also accepts a right-eye stamp. A frame from a later pair is
+        never substituted for the processed one.
+        """
+        wanted = [value for value in (self._stamp_seconds(left_msg),
+                                      self._stamp_seconds(right_msg))
+                  if value is not None]
+        end = time.time() + FRESH_DEPTH_TIMEOUT
+        while time.time() < end:
+            with self.lock:
+                snapshots = list(self.disparity_history)
+            if not wanted:
+                if snapshots:
+                    return snapshots[-1]
+            else:
+                best = None
+                best_delta = DEPTH_STAMP_TOLERANCE
+                for snap in snapshots:
+                    stamp = self._stamp_seconds(snap)
+                    if stamp is None:
+                        continue
+                    delta = min(abs(stamp - value) for value in wanted)
+                    if delta <= best_delta:
+                        best = snap
+                        best_delta = delta
+                if best is not None:
+                    return best
             time.sleep(0.05)
         return None
 
@@ -168,6 +238,19 @@ class VisionNode(Node):
                     left_msg, right_msg = photo
                     jpegs = [self._to_jpeg(left_msg), self._to_jpeg(right_msg)]
                     result["image"] = self.save(left_msg, request["id"])
+                    disparity = self.fresh_disparity(left_msg, right_msg)
+                    if disparity is not None:
+                        try:
+                            result["depth_map"] = disparity_depth.encode_disparity(
+                                disparity, self.config,
+                                stride=self.depth_map_stride,
+                                block=self.depth_map_block,
+                                max_depth_m=self.depth_map_max_range)
+                        except Exception as depth_error:
+                            result["depth_map_error"] = str(depth_error)
+                    else:
+                        result["depth_map_error"] = (
+                            "No disparity frame matched this stereo pair")
                     self.configure_host_models()
                     entries = vision_pipelines.run_pipeline(
                         self.pipeline, request["target"],

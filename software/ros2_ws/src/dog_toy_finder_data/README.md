@@ -19,6 +19,14 @@ Writes `poses.csv`, `vision.jsonl`, `images/`, and `manifest.json` under
 ros2 run dog_toy_finder_data dataset_summary /tmp/dog_toy_dataset/run1
 ```
 
+## Shared helpers
+
+`dog_toy_finder_data/toy_geometry.py` holds the bearing convention used by
+mapping, homing, and the experiment harness. `depth_map.py` defines the compact,
+JSON-safe depth-map payload that `vision_node` attaches to `/vision/result` and
+the occupancy mapper decodes. Both are pure Python so they can be unit-tested
+without ROS, cameras, or models.
+
 ## LLM comparison trials
 
 Vision and planning comparisons share one CSV schema and one scoring tool, so
@@ -103,8 +111,14 @@ repeatable comparisons.
 ### Planning trials
 
 `rosa_agent` appends one row per prompt and model, including the reply, the
-wall-clock time, and the tools the model called. Comparison models are loaded
-and unloaded one at a time so each gets all the available VRAM:
+wall-clock time, and the tools the model called. Its six tools are `forward`,
+`reverse`, `turn_left`, `turn_right`, `scan`, and `go_to_frontier`; a scan
+navigates around mapped obstacles toward a found toy on a footprint-safe route
+that prefers open space, aims at it, and reports a post-move vision heading
+check. If no toy is visible, the model can call `go_to_frontier()` and scan
+again. Comparison
+models are loaded and unloaded one at a time so each gets all the available
+VRAM:
 
 ```bash
 cd /workspace/software/rosa_agent

@@ -26,7 +26,7 @@ def pipeline_name(explicit=None, config=None, environ=None):
     """Return a validated pipeline name from the first configured source."""
     env = os.environ if environ is None else environ
     name = (explicit or env.get("VISION_PIPELINE")
-            or (config or {}).get("pipeline") or TRIANGULATION)
+            or (config or {}).get("pipeline") or STEREO_NET)
     name = str(name).strip().lower()
     if name not in PIPELINES:
         raise ValueError("Unknown vision pipeline %r; choose one of: %s"

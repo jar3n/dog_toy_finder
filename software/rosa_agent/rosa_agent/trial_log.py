@@ -10,9 +10,9 @@ the model, prompt, reply, latency, and the tools the model called; fill the
 ``gt_*`` columns later in a spreadsheet, or supply a JSON file:
 
     {
-      "default": {"expected_action": "drive_distance", "expected_args": "forward,1"},
+      "default": {"expected_action": "forward", "expected_args": "1"},
       "models": {
-        "mistral": {"expected_action": "drive_distance", "expected_args": "1"}
+        "mistral": {"expected_action": "forward", "expected_args": "1"}
       }
     }
 

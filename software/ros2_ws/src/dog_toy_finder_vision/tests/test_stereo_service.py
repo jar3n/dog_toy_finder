@@ -255,12 +255,12 @@ class HostServiceTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"STEREO_SERVICE_URL": url}):
                 status = depth_client.configure(config)
                 self.assertTrue(status["ok"])
-                self.assertEqual(status["model"], "lite_any_stereo")
+                self.assertEqual(status["model"], "fast_foundation_stereo")
                 result = depth_client.sample(
                     _jpeg_bytes(), _jpeg_bytes(),
                     {"sample_source": "mask_pixels",
                      "points": [[100, 120], [101, 120]]}, config)
-            self.assertEqual(result["model"], "lite_any_stereo")
+            self.assertEqual(result["model"], "fast_foundation_stereo")
             self.assertEqual(result["depth_m"], 1.0)
             self.assertEqual(sample_mock.call_args.kwargs["points"],
                              [[100, 120], [101, 120]])

@@ -24,14 +24,15 @@ from . import depth_client, open_vocab_stereo, vision_answer, vision_config, \
 def model_name(config):
     """Fallback dense model name when the host service does not report one."""
     configured = vision_config.get(config, "stereo-net", "name")
-    return str(configured or "lite_any_stereo")
+    return str(configured or "fast_foundation_stereo")
 
 
 def detector_name(config, remote_name=None):
     """Report the detector used on the single left image."""
     if remote_name:
         return str(remote_name)
-    return str(vision_config.get(config, "open_vocab", "name") or "yolov8s-world")
+    return str(vision_config.get(config, "open_vocab", "name")
+               or "grounding-dino-tiny")
 
 
 def _entry(answer, name, detector, confidence, seconds, distance_source):

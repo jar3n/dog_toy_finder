@@ -13,7 +13,7 @@ import urllib.request
 from langchain_ollama import ChatOllama
 from rosa import ROSA
 
-from . import tools, vision_tools
+from . import tools
 from .prompts import build_prompts
 
 
@@ -62,16 +62,12 @@ def build_agent(model: str = None, streaming: bool = False) -> ROSA:
         ros_version=2,
         llm=llm,
         tools=[
-            tools.get_pose,
-            tools.drive_distance,
-            tools.turn,
-            tools.go_to,
-            tools.run_search,
-            tools.check_failsafe,
-            tools.stop_robot,
-            vision_tools.describe_scene,
-            vision_tools.find_toy,
-            vision_tools.is_path_clear,
+            tools.forward,
+            tools.reverse,
+            tools.turn_left,
+            tools.turn_right,
+            tools.scan,
+            tools.go_to_frontier,
         ],
         prompts=build_prompts(),
         verbose=True,

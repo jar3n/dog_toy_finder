@@ -2,7 +2,13 @@
 
 This guide covers live comparison of planning models through ROSA. The same
 prompt is sent to every model, and one row per model is appended to the shared
-planning CSV. Vision-pipeline comparison is separate; see the
+planning CSV. ROSA exposes only `forward`, `reverse`, `turn_left`, `turn_right`,
+`scan`, and `go_to_frontier`; ground-truth actions should use those names. A
+scan navigates around mapped obstacles toward a found toy on a footprint-safe
+route that prefers open space, aims at it, and uses a post-move vision check to
+report whether it is still heading toward the toy. If no toy is visible, the
+model should call `go_to_frontier()` and then scan again.
+Vision-pipeline comparison is separate; see the
 [vision comparison guide](vision_comparison_guide.md).
 
 Both trial kinds use `dog_toy_finder_data.llm_trials` for CSV schema, scoring,
@@ -98,8 +104,8 @@ Create `gt_planning.json` for a single prompt:
 
 ```json
 {
-  "expected_action": "drive_distance",
-  "expected_args": "forward,1",
+  "expected_action": "forward",
+  "expected_args": "1",
   "success": true,
   "notes": "robot moved forward about 1 m"
 }
@@ -121,20 +127,20 @@ For several prompts or model-specific expectations, use the structured form:
 ```json
 {
   "default": {
-    "expected_action": "run_search",
-    "expected_args": "red ball,one"
+    "expected_action": "scan",
+    "expected_args": "red ball"
   },
   "models": {
     "mistral": {
-      "expected_args": "1"
+      "expected_action": "scan"
     }
   },
   "prompts": [
     {
       "prompt": "Turn left 90 degrees.",
       "ground_truth": {
-        "expected_action": "turn",
-        "expected_args": "left,90"
+        "expected_action": "turn_left",
+        "expected_args": "90"
       }
     }
   ]

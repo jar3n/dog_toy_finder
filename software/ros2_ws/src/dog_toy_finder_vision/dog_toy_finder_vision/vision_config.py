@@ -27,7 +27,7 @@ DEFAULT_CONFIG_PATH = os.path.join(
 # Minimal defaults so a partial user config still loads. The committed YAML is
 # the authoritative, fully commented example.
 DEFAULTS = {
-    "pipeline": "triangulation",
+    "pipeline": "stereo-net",
     "camera": {
         "width": 320,
         "height": 240,
@@ -53,8 +53,8 @@ DEFAULTS = {
         "right_rectified_topic": "/stereo/right/image_rect_color",
     },
     "open_vocab": {
-        "detector": "yolo_world",
-        "name": "yolov8s-world",
+        "detector": "grounding_dino",
+        "name": "grounding-dino-tiny",
         "service_url": "http://localhost:5006",
         "timeout_s": 60,
         "confidence_threshold": 0.25,
@@ -64,8 +64,8 @@ DEFAULTS = {
         "max_vertical_delta_px": 20,
     },
     "stereo-net": {
-        "model": "lite_any_stereo",
-        "name": "lite_any_stereo",
+        "model": "fast_foundation_stereo",
+        "name": "fast_foundation_stereo",
         "service_url": "http://localhost:5007",
         "timeout_s": 180,
         "window_radius_px": 3,
@@ -358,7 +358,7 @@ def detector_backend(config):
     """
     configured = (get(config, "open_vocab", "detector")
                   or get(config, "open_vocab", "name")
-                  or "yolov8s-world")
+                  or "grounding-dino-tiny")
     return canonical_detector_backend(configured)
 
 
@@ -372,7 +372,7 @@ def depth_backend(config):
     """Return the dense-stereo backend selected by ``stereo-net`` config."""
     configured = (get(config, "stereo-net", "model")
                   or get(config, "stereo-net", "name")
-                  or "lite_any_stereo")
+                  or "fast_foundation_stereo")
     return canonical_depth_backend(configured)
 
 

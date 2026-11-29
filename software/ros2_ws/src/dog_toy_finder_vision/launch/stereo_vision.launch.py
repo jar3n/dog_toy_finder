@@ -29,7 +29,9 @@ Run inside the ROS 2 container:
     ros2 launch dog_toy_finder_vision stereo_vision.launch.py vision:=false
 
 ``pipeline`` falls back to ``$VISION_PIPELINE``, then the detector YAML's
-``pipeline`` key, then ``triangulation``. ``triangulation`` sends rectified
+``pipeline`` key, then ``stereo-net``. The committed defaults select
+``stereo-net`` with ``grounding_dino`` + ``fast_foundation_stereo``.
+``triangulation`` sends rectified
 JPEGs to the host-side detector service (``scripts/start_yolo_service.sh``).
 ``stereo-net`` detects in the left image only and asks the host dense-stereo
 service (``scripts/start_stereo_service.sh``) for depth. Torch, models, and
@@ -290,7 +292,7 @@ def generate_launch_description():
                               description="YAML with stereo geometry and pipeline settings"),
         DeclareLaunchArgument("pipeline", default_value="",
                               description="Vision pipeline: triangulation|stereo-net "
-                                          "(default: $VISION_PIPELINE / YAML / triangulation)"),
+                                          "(default: $VISION_PIPELINE / YAML / stereo-net)"),
         DeclareLaunchArgument("yolo_service_url", default_value="",
                               description="Host open-vocabulary detector service URL "
                                           "(default: $YOLO_SERVICE_URL / YAML / http://localhost:5006)"),

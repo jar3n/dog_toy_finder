@@ -1,16 +1,17 @@
-"""ROSA run_search tool tests (fake robot + scripted vision).
+"""ROSA scan E2E tests (fake robot + scripted vision).
 
-Stubs the langchain_core `tool` decorator so the tool functions import
-without the full LangChain/Rosa stack, then drives the real RobotSession
-and the real autonomous search node through the tool.
+Stubs the LangChain `tool` decorator so the six tool functions import without
+the full LangChain/ROSA stack, then drives the real RobotSession, Mover, and
+VisionSession through fake ROS nodes.
 
-  MODE=one    single toy, stops after the first side (~1 min incl. startup)
-  MODE=all    two scripted toys, keeps sweeping (~2-3 min)
-  MODE=multi  two target kinds; only one is ever visible (~2-3 min)
+  MODE=scan   one toy seen; scan completes the sweep and aims at it
+  MODE=multi  a labelled toy from a comma-separated target list
+  MODE=none   no toy visible; go_to_frontier() drives to /map, then scan runs
 
-    MODE=one ROSA_REQUIRE_APPROVAL=0 python3 tests_e2e/rosa_search.py
+    MODE=scan ROSA_REQUIRE_APPROVAL=0 python3 tests_e2e/rosa_search.py
 """
 
+import math
 import os
 import sys
 import threading
@@ -25,40 +26,50 @@ lc.tools = tools_mod
 sys.modules["langchain_core"] = lc
 sys.modules["langchain_core.tools"] = tools_mod
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(REPO_ROOT, "software", "rosa_agent"))
 
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
 
-from fakes import FakeRobot, FakeVision, FakeVisionPerTarget
+from fakes import FakeMap, FakeRobot, FakeVision, FakeVisionPerTarget
 
-MODE = os.environ.get("MODE", "one")
+MODE = os.environ.get("MODE", "scan")
 
-if MODE == "one":
-    ANSWERS = [
-        {"target_visible": False},
-        {"target_visible": True, "lateral_bearing_deg": 0.0,
-         "distance_m": 0.3},
-    ]
-elif MODE == "all":
-    ANSWERS = [
-        {"target_visible": False},
-        {"target_visible": True, "lateral_bearing_deg": 15.0,
-         "distance_m": 0.6},
-        {"target_visible": True, "lateral_bearing_deg": 15.0,
-         "distance_m": 0.3},
-        {"target_visible": False},
-        {"target_visible": True, "lateral_bearing_deg": -15.0,
-         "distance_m": 0.3},
-        {"target_visible": False},
-        {"target_visible": False},
-        {"target_visible": False},
-        {"target_visible": False},
-    ]
+
+def hidden(visible=False, bearing=0.0, distance=0.3, label=None):
+    """Build one scripted vision answer for a scan stop."""
+    answer = {
+        "target_visible": bool(visible),
+        "lateral_bearing_deg": float(bearing),
+        "distance_m": float(distance),
+    }
+    if label:
+        answer["target"] = label
+    return answer
+
+
+if MODE == "scan":
+    ANSWERS = [hidden()]
+    ANSWERS[1] = hidden(True, 30.0, 0.3, "green ball")
+    ANSWERS += [hidden() for _ in range(6)]  # eight stops total
+    ANSWERS.append(hidden(True, 0.0, 0.3, "green ball"))  # post-move check
+    TARGET = "green ball"
+    EXPECTED_HEADING = math.radians(45.0 + 30.0)
 elif MODE == "multi":
-    ANSWERS = []
+    ANSWERS = [hidden(), hidden(), hidden(True, -20.0, 0.3, "blue bone")]
+    ANSWERS += [hidden() for _ in range(5)]
+    ANSWERS.append(hidden(True, 0.0, 0.3, "blue bone"))  # post-move check
+    TARGET = "red ball,blue bone"
+    EXPECTED_HEADING = math.radians(45.0 * 2 - 20.0)
+elif MODE == "none":
+    ANSWERS = [hidden() for _ in range(8)]
+    TARGET = "red ball"
+    EXPECTED_HEADING = None
 else:
-    ANSWERS = []
+    raise SystemExit("unknown MODE %r" % MODE)
 
 
 def check(name, cond):
@@ -67,30 +78,22 @@ def check(name, cond):
         raise SystemExit(1)
 
 
-sys.path.insert(0, "/workspace/software/rosa_agent")
 os.environ["ROSA_REQUIRE_APPROVAL"] = "0"
 
 from rosa_agent.robot import get_robot
+from rosa_agent.vision import close_vision
 from rosa_agent import tools
 
 rclpy.init()
 robot_driver = FakeRobot()
+fake_map = FakeMap()
 if MODE == "multi":
-    vision = FakeVisionPerTarget({
-        "red ball": [{"target_visible": False}],
-        "blue bone": [
-            {"target_visible": False},
-            {"target_visible": True, "lateral_bearing_deg": 0.0,
-             "distance_m": 0.3},
-            # Repeats after this, so the toy is seen once and the find-all
-            # search does not record the same toy from every later pose.
-            {"target_visible": False},
-        ],
-    })
+    vision = FakeVisionPerTarget({TARGET: ANSWERS})
 else:
     vision = FakeVision(ANSWERS)
 ex = SingleThreadedExecutor()
 ex.add_node(robot_driver)
+ex.add_node(fake_map)
 ex.add_node(vision)
 threading.Thread(target=ex.spin, daemon=True).start()
 time.sleep(0.5)
@@ -98,32 +101,50 @@ time.sleep(0.5)
 session = get_robot()
 check("robot session ready", session.ready(timeout=8.0))
 
-# Invalid requests never move the robot.
-check("invalid mode rejected",
-      "Invalid search" in tools.run_search("red ball", "bogus"))
-check("empty target rejected",
-      "Invalid search" in tools.run_search("", "one"))
+# Bad motion arguments never move the robot.
+check("negative distance rejected", "Invalid forward" in tools.forward("-1"))
+check("oversized turn rejected", "Invalid turn_left" in tools.turn_left("200"))
 
-target = "red ball,blue bone" if MODE == "multi" else "red ball"
-# "multi" is a test scenario name, not a run_search mode: both find-all
-# scenarios use the tool's "all" mode.
-search_mode = "all" if MODE == "multi" else MODE
-t0 = time.time()
-out = tools.run_search(target, search_mode)
-elapsed = time.time() - t0
-print("run_search %s ->" % MODE, out[:240], flush=True)
+out = tools.scan(TARGET)
+print("scan %s ->" % MODE, out[:300], flush=True)
+check("eight stereo-pair checks", "8/8 stereo-pair checks" in out)
+check("eight 45-degree turns", "8 45-degree turns" in out)
+check("scripted vision asks", vision.count == 8)
 
-if MODE == "one":
-    check("one mode reported 1 toy", "Toys found: 1" in out)
-    check("one mode stopped fast < 60s (%.1f)" % elapsed, elapsed < 60.0)
-elif MODE == "all":
-    check("find_all reported 2 toys", "Toys found: 2" in out)
-    check("find_all finished < 180s (%.1f)" % elapsed, elapsed < 180.0)
-elif MODE == "multi":
-    check("multi-target found 1 toy", "Toys found: 1" in out)
-    check("toy labelled blue bone", "(blue bone)" in out)
-    check("multi finished < 180s (%.1f)" % elapsed, elapsed < 180.0)
+if MODE != "none":
+    check("post-move vision check ran", "Post-move vision check" in out)
 
-print("PASS ROSA run_search scenario (%s)" % MODE, flush=True)
+if MODE == "none":
+    check("no toys recorded", "Toys recorded: 0" in out)
+    check("scan did not aim", "did not aim" in out)
+    check("scan requested frontier exploration", "Call go_to_frontier()" in out)
+    check("scan did not drive", math.hypot(*session.mover.pose()[:2]) < 0.1)
+
+    frontier_out = tools.go_to_frontier()
+    print("go_to_frontier ->", frontier_out[:300], flush=True)
+    check("drove to frontier", "Drove to frontier" in frontier_out)
+    check("robot moved toward frontier",
+          math.hypot(*session.mover.pose()[:2]) > 0.1)
+
+    out = tools.scan(TARGET)
+    print("second scan ->", out[:300], flush=True)
+    check("second scan ran", "8/8 stereo-pair checks" in out)
+    check("second scan found no toy", "Toys recorded: 0" in out)
+    check("second scan did not aim", "did not aim" in out)
+    check("scripted vision asks", vision.count == 16)
+else:
+    check("toy seen during scan", "Toy seen at stops %d" % (2 if MODE == "scan" else 3) in out)
+    if MODE == "multi":
+        check("toy label preserved", "blue bone" in out)
+    check("scan aimed at toy", "Aimed at" in out)
+    check("post-move check confirms heading", "still heading toward it" in out)
+    check("scripted vision asks", vision.count == 9)
+    check("scan heading matches toy bearing",
+          abs(math.atan2(math.sin(session.mover.pose()[2] - EXPECTED_HEADING),
+                         math.cos(session.mover.pose()[2] - EXPECTED_HEADING)))
+          < math.radians(10.0))
+
+print("PASS ROSA six-tool scenario (%s)" % MODE, flush=True)
+close_vision()
 ex.shutdown()
 os._exit(0)

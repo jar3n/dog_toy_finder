@@ -105,7 +105,7 @@ class TestVisionConfig(unittest.TestCase):
         self.assertEqual(vision_config.stereo_disparity_offset_px(config), 0.0)
 
     def test_detector_backend_accepts_backend_ids_and_weights_aliases(self):
-        self.assertEqual(vision_config.detector_backend({}), "yolo_world")
+        self.assertEqual(vision_config.detector_backend({}), "grounding_dino")
         self.assertEqual(
             vision_config.detector_backend(
                 {"open_vocab": {"detector": "grounding_dino"}}),
@@ -129,7 +129,8 @@ class TestVisionConfig(unittest.TestCase):
                 {"open_vocab": {"detector": "not-a-model"}})
 
     def test_depth_backend_accepts_model_key_and_legacy_name(self):
-        self.assertEqual(vision_config.depth_backend({}), "lite_any_stereo")
+        self.assertEqual(vision_config.depth_backend({}),
+                         "fast_foundation_stereo")
         self.assertEqual(
             vision_config.depth_backend(
                 {"stereo-net": {"model": "rt_igevpp"}}),

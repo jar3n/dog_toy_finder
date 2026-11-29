@@ -17,7 +17,8 @@
 # ignores this default and sweeps all models unless filters are passed):
 #   triangulation - detect in both eyes, triangulate distance from disparity
 #   stereo-net  - detect in the left eye, read dense-stereo depth
-pipeline: triangulation
+# The committed default is stereo-net with grounding_dino + fast_foundation_stereo.
+pipeline: stereo-net
 
 camera:
   # Rectified image size in pixels. Must match the launch width/height and the
@@ -69,11 +70,11 @@ camera:
 open_vocab:
   # Host detector backend selected by POST /configure. Known weights stems are
   # also accepted, e.g. yolov8s-world, yoloe-26s-seg, grounding-dino-tiny.
-  detector: yolo_world
+  detector: grounding_dino
 
   # Model name recorded in results. The service reports its own name, so this is
   # only a fallback; update it when switching to a different backend.
-  name: yolov8s-world
+  name: grounding-dino-tiny
 
   # Base URL of the host detector service. Overridden by YOLO_SERVICE_URL in the
   # container or the launch argument yolo_service_url.
@@ -107,10 +108,10 @@ open_vocab:
 stereo-net:
   # Host dense-stereo backend selected by POST /configure:
   #   lite_any_stereo | fast_foundation_stereo | rt_igevpp
-  model: lite_any_stereo
+  model: fast_foundation_stereo
 
   # Fallback depth model name recorded when the service omits one.
-  name: lite_any_stereo
+  name: fast_foundation_stereo
 
   # Base URL of the host depth service. Overridden by STEREO_SERVICE_URL in the
   # container or the launch argument stereo_service_url.

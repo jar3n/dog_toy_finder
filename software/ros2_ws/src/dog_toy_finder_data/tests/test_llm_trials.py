@@ -201,9 +201,9 @@ class PlanningMetricsTests(unittest.TestCase):
     def test_expected_action_and_args_are_found(self):
         row = {
             "reply": "I will drive forward 1 metre.",
-            "tool_calls": '[{"name": "drive_distance", "input": {"direction": "forward", "meters": 1}}]',
-            "gt_expected_action": "drive_distance",
-            "gt_expected_args": "forward,1",
+            "tool_calls": '[{"name": "forward", "input": {"meters": 1}}]',
+            "gt_expected_action": "forward",
+            "gt_expected_args": "1",
         }
         metrics = llm_trials.planning_metrics(row)
         self.assertTrue(metrics["action_mentioned"])
@@ -212,10 +212,10 @@ class PlanningMetricsTests(unittest.TestCase):
 
     def test_missing_argument_lowers_score(self):
         row = {
-            "reply": "I will call drive_distance to go forward.",
+            "reply": "I will call forward to go forward.",
             "tool_calls": "",
-            "gt_expected_action": "drive_distance",
-            "gt_expected_args": "forward,2",
+            "gt_expected_action": "forward",
+            "gt_expected_args": "2",
         }
         metrics = llm_trials.planning_metrics(row)
         self.assertTrue(metrics["action_mentioned"])
@@ -226,7 +226,7 @@ class PlanningMetricsTests(unittest.TestCase):
         row = {
             "reply": "I cannot do that.",
             "tool_calls": "",
-            "gt_expected_action": "drive_distance",
+            "gt_expected_action": "forward",
             "gt_success": "True",
         }
         self.assertEqual(llm_trials.planning_metrics(row)["score"], 1.0)

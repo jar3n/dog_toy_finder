@@ -21,13 +21,16 @@ computer, never in the ROS container.
 
 The live pipeline is chosen by the launch arg `pipeline:=triangulation|stereo-net`,
 the `VISION_PIPELINE` environment variable, or the top-level `pipeline` key in
-`vision_detectors.yaml` (in that order of precedence). `vision_eval` defaults to
-the full model matrix in one run and has `--pipeline NAME` plus repeatable
-`--detector` / `--depth-model` flags for a subset.
+`vision_detectors.yaml` (in that order of precedence). The committed defaults
+select `stereo-net` with `grounding_dino` and `fast_foundation_stereo`.
+`vision_eval` still defaults to the full model matrix in one run and has
+`--pipeline NAME` plus repeatable `--detector` / `--depth-model` flags for a
+subset.
 
-The node subscribes only to `/stereo/{left,right}/image_rect_color`. Raw images
-still exist for rectification and the point-cloud pipeline, but detector inputs
-are rectified.
+The detector inputs are `/stereo/{left,right}/image_rect_color`; raw images still
+exist for rectification and the point-cloud pipeline. The node also subscribes
+to `/stereo/disparity` so each answer carries the depth map computed from the
+same rectified pair. Raw images are never sent to the host detector services.
 
 Comparison is **capture-first**. `vision_capture` saves several rectified
 left/right shots per scene with operator-measured ground truth, and `vision_eval`
@@ -60,6 +63,7 @@ is emitted or accepted.
 |---|---|---|
 | `/stereo/left/image_rect_color` | `sensor_msgs/Image` | `image_proc` rectify |
 | `/stereo/right/image_rect_color` | `sensor_msgs/Image` | `image_proc` rectify |
+| `/stereo/disparity` | `stereo_msgs/DisparityImage` | `stereo_image_proc` |
 | `/vision/ask` | `std_msgs/String` (JSON) | user / planner |
 | `/vision/result` | `std_msgs/String` (JSON) | `vision_node` |
 
@@ -75,8 +79,8 @@ The path is set once in `scripts/full_system_eval.conf` as
 `VISION_DETECTOR_CONFIG` and forwarded through the launch file. Put your
 measured camera values there:
 
-- `pipeline` — live `/vision/ask` pipeline: `triangulation` (default) or
-  `stereo-net`; offline `vision_eval` runs both unless `--pipeline` is passed
+- `pipeline` — live `/vision/ask` pipeline: `stereo-net` (default) or
+  `triangulation`; offline `vision_eval` runs both unless `--pipeline` is passed
 - `open_vocab.service_url` — host detector service URL (default
   `http://localhost:5006`; `YOLO_SERVICE_URL` overrides it)
 - `open_vocab.timeout_s` — HTTP timeout in seconds
@@ -117,6 +121,41 @@ The bearing convention is `atan((left.cx - u) / left.fx)` in degrees, where `u`
 is the target's horizontal pixel centre in the rectified left image. Positive
 values mean the target is left of the optical axis; zero means centred. This
 same field is used by live control, mapping, and offline scoring.
+
+### Depth map carried on `/vision/result`
+
+For each ask, the node selects the `DisparityImage` whose stamp matches the
+processed left/right pair and adds a compact `depth_map` field to the result
+envelope:
+
+```json
+{
+  "format": "depth_map_v1",
+  "width": 40,
+  "height": 30,
+  "image_width": 320,
+  "image_height": 240,
+  "fx": 250.0,
+  "fy": 250.0,
+  "cx": 160.0,
+  "cy": 120.0,
+  "baseline_m": 0.08,
+  "depth_f32_b64": "...",
+  "observed_b64": "...",
+  "min_depth_m": 0.1,
+  "max_depth_m": 5.0,
+  "stamp": {"sec": 0, "nanosec": 0}
+}
+```
+
+`depth_f32_b64` is row-major little-endian float32 depth along the optical
+axis; `observed_b64` marks which downsampled pixels were inside the disparity
+image's valid window. Invalid disparity is encoded as NaN but remains observed,
+so the mapper can clear stale cells seen again with no reliable depth. The
+launch arguments `depth_map_stride` (default `8`), `depth_map_block` (default
+`4`) and `depth_map_max_range` (default `5.0` m) control size, noise filtering,
+and range. If no matching disparity is available, the answer is still published
+without the `depth_map` field.
 
 ## Triangulation pipeline
 
