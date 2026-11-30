@@ -9,10 +9,14 @@ html, body {
 
 canvas {
   display: block;
+  position: absolute;
+  inset: 0;
+  z-index: 0;
 }
 
 #bar {
   position: absolute;
+  z-index: 10;
   top: 10px;
   left: 10px;
   right: 10px;
@@ -59,6 +63,7 @@ button.secondary:hover {
 
 #legend {
   position: absolute;
+  z-index: 10;
   bottom: 10px;
   left: 10px;
   background: rgba(0, 0, 0, 0.65);
@@ -83,6 +88,10 @@ button.secondary:hover {
 
 .swatch.vision {
   background: #3377dd;
+}
+
+.swatch.depth {
+  background: #9944cc;
 }
 
 .swatch.both {

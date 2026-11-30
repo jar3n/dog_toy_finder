@@ -21,15 +21,16 @@ from geometry_msgs.msg import Twist
 from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Int8MultiArray, String
 
 
 class FakeRobot(Node):
     """Integrates /cmd_vel_auto into /odometry/filtered.
 
     By default IR stays clear. With ``ir_block_on_forward`` the sensor latches
-    blocked on the first forward command, which drives the fake `/map` publisher
-    to emit the IR/depth cell the ROSA toy-approach tool uses for arrival.
+    blocked on the first forward command, which drives the fake map publishers
+    to emit a definite occupied cell and the `/map_sources` agreement label the
+    ROSA toy-approach tool uses for arrival.
     """
 
     def __init__(self, node_name="fake_robot", ir_block_on_forward=False):
@@ -74,11 +75,11 @@ class FakeRobot(Node):
 
 
 class FakeMap(Node):
-    """Publishes a known-free corridor plus IR/depth obstacle cells on /map.
+    """Publishes a certain-free corridor plus IR/depth obstacle cells.
 
-    While ``/ir_obstacle/detected`` is blocked, it also writes a value-85 cell
-    (multi-sensor agreement) ahead of the robot. That stands in for the mapper
-    fusing the forward IR hit with the stereo depth estimate of the toy.
+    ``/map`` now carries occupancy probability, so the obstacle cell is 100.
+    The provenance goes on ``/map_sources`` as 85 (multi-sensor agreement),
+    which is what ROSA uses as arrival evidence.
     """
 
     RESOLUTION = 0.05
@@ -91,6 +92,8 @@ class FakeMap(Node):
         super().__init__(node_name)
         self.pub = self.create_publisher(
             OccupancyGrid, "/map", qos_profile_sensor_data)
+        self.source_pub = self.create_publisher(
+            Int8MultiArray, "/map_sources", qos_profile_sensor_data)
         self.pose = (0.0, 0.0, 0.0)
         self.ir_blocked = False
         self.create_subscription(Odometry, "/odometry/filtered", self.on_pose,
@@ -123,6 +126,7 @@ class FakeMap(Node):
         msg.info.origin.position.x = self.ORIGIN
         msg.info.origin.position.y = self.ORIGIN
         data = [-1] * (self.WIDTH * self.HEIGHT)
+        sources = [0] * (self.WIDTH * self.HEIGHT)
         for x_step in range(-10, 45):
             x = x_step * self.RESOLUTION
             for y_step in range(-8, 13):
@@ -135,9 +139,13 @@ class FakeMap(Node):
             hit_y = self.pose[1] + self.DEPTH_HIT_RANGE * math.sin(self.pose[2])
             row, col = self._cell(hit_x, hit_y)
             if 0 <= row < self.HEIGHT and 0 <= col < self.WIDTH:
-                data[row * self.WIDTH + col] = 85  # IR + depth agreement
+                data[row * self.WIDTH + col] = 100  # definite occupied
+                sources[row * self.WIDTH + col] = 85  # IR + depth agreement
         msg.data = data
         self.pub.publish(msg)
+        source_msg = Int8MultiArray()
+        source_msg.data = sources
+        self.source_pub.publish(source_msg)
 
 
 class FakeVision(Node):

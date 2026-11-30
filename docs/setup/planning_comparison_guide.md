@@ -6,8 +6,10 @@ planning CSV. ROSA exposes only `forward`, `reverse`, `turn_left`, `turn_right`,
 `scan`, `find_nearest_frontier`, and `drive_to_toy`; ground-truth actions should
 use those names. `scan` only searches: if it finds a toy, the model should call
 `drive_to_toy()`, which navigates around mapped obstacles on a footprint-safe
-route that prefers open space, executes it with motion primitives, and treats a
-fresh IR/depth cell in the mapper's `/map` as arrival confirmation. If no toy is visible, the
+route that prefers high-confidence free space, executes it with motion
+primitives, and treats a fresh IR/depth/agreement cell on `/map_sources` as
+arrival confirmation. `/map` carries occupancy probability, not source labels.
+If no toy is visible, the
 model should call `find_nearest_frontier()`, drive there with primitives, and
 then scan again.
 Vision-pipeline comparison is separate; see the

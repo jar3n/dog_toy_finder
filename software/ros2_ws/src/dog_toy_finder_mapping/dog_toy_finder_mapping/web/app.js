@@ -1,187 +1,350 @@
-import * as THREE from 'three';
-import { OrbitControls } from '/static/OrbitControls.js';
+// Dependency-free top-down map viewer. This intentionally uses Canvas2D only:
+// no WebGL, no module imports, and no Three.js. The grid, probability ramp,
+// obstacle provenance, and robot marker all render with plain canvas calls.
+(() => {
+  'use strict';
 
-const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x111111);
-const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.01, 1000);
-camera.position.set(0, 8, 8);
-const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
-renderer.setSize(innerWidth, innerHeight);
-document.body.appendChild(renderer.domElement);
-const controls = new OrbitControls(camera, renderer.domElement);
-controls.target.set(0, 0, 0);
-
-scene.add(new THREE.AmbientLight(0xffffff, 0.6));
-const dir = new THREE.DirectionalLight(0xffffff, 0.8);
-dir.position.set(5, 10, 5);
-scene.add(dir);
-
-const group = new THREE.Group();
-scene.add(group);
-const info = document.getElementById('info');
-
-// Occupancy values published by occupancy_mapper.
-const LAYERS = [
-  { key: 'ir', value: 100, color: 0xcc3333, height: 2.0 },
-  { key: 'vision', value: 70, color: 0x3377dd, height: 1.6 },
-  { key: 'both', value: 85, color: 0xffaa22, height: 2.6 },
-  { key: 'toy', value: 60, color: 0x22bb66, height: 1.4 },
-];
-
-function clearGroup() {
-  while (group.children.length) {
-    const obj = group.children.pop();
-    obj.traverse(child => {
-      if (child.geometry) child.geometry.dispose();
-      if (child.material) {
-        const mats = Array.isArray(child.material) ? child.material : [child.material];
-        mats.forEach(m => m.dispose());
-      }
-    });
+  const info = document.getElementById('info');
+  const canvas = document.createElement('canvas');
+  canvas.id = 'map-canvas';
+  document.body.insertBefore(canvas, document.body.firstChild);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    info.textContent = 'This browser does not support Canvas2D';
+    return;
   }
-}
 
-function resetView() {
-  camera.position.set(0, 8, 8);
-  controls.target.set(0, 0, 0);
-  controls.update();
-}
+  addEventListener('error', event => {
+    info.textContent = `Viewer error: ${event.message}`;
+  });
+  addEventListener('unhandledrejection', event => {
+    info.textContent = `Viewer error: ${event.reason}`;
+  });
 
-function savePng() {
-  renderer.render(scene, camera);
-  renderer.domElement.toBlob(blob => {
-    if (!blob) return;
-    const d = new Date();
-    const pad = n => String(n).padStart(2, '0');
-    const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`
-                + `-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `dog-toy-map-${stamp}.png`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }, 'image/png');
-}
+  const DEFAULT_MAP = {
+    stamp: 0.0,
+    waiting: true,
+    resolution: 0.05,
+    width: 200,
+    height: 200,
+    origin: { x: -5.0, y: -5.0 },
+    data: new Array(200 * 200).fill(-1),
+  };
+  const DEFAULT_SOURCES = {
+    version: 0,
+    waiting: true,
+    data: new Array(200 * 200).fill(0),
+  };
 
-document.getElementById('save').addEventListener('click', savePng);
-document.getElementById('reset').addEventListener('click', resetView);
+  // /map_sources labels. /map itself is a full occupancy probability:
+  // -1 unknown, 0 certain free, 1..99 probable free, 100 definite occupied.
+  const SOURCE_LAYERS = [
+    { key: 'toy', value: 60, color: '#22bb66' },
+    { key: 'vision', value: 70, color: '#3377dd' },
+    { key: 'depth', value: 75, color: '#9944cc' },
+    { key: 'both', value: 85, color: '#ffaa22' },
+    { key: 'ir', value: 100, color: '#cc3333' },
+  ];
+  const SOURCE_COLORS = new Map(
+    SOURCE_LAYERS.map(layer => [layer.value, layer.color]));
 
-async function fetchJSON(url) {
-  const r = await fetch(url, { cache: 'no-store' });
-  if (!r.ok) return null;
-  return r.json();
-}
+  // Bright blue means highly probable free space; dark blue means the 10%
+  // free floor. Occupancy 0 (certain free) is drawn white separately.
+  function probabilityColor(occupancy) {
+    const t = Math.max(0, Math.min(1, (occupancy - 1) / 98));
+    const free = 1 - t;
+    const red = Math.round(20 + 30 * free);
+    const green = Math.round(60 + 160 * free);
+    const blue = Math.round(140 + 115 * free);
+    return `rgb(${red},${green},${blue})`;
+  }
 
-function rebuildMap(m, path, toys) {
-  clearGroup();
+  let map = DEFAULT_MAP;
+  let sources = DEFAULT_SOURCES;
+  let path = { points: [] };
+  let toys = [];
+  let robot = { stamp: 0.0, waiting: true, x: 0.0, y: 0.0, yaw: 0.0 };
+  let zoom = 1.0;
+  let panX = 0;
+  let panY = 0;
+  let dragging = false;
+  let lastX = 0;
+  let lastY = 0;
+  let lastStateKey = '';
+  let polling = false;
+  let lastPoll = 0;
+  const POLL_MS = 300;
 
-  const res = m.resolution;
-  const w = m.width, h = m.height;
-  const ox = m.origin.x, oy = m.origin.y;
+  function transform() {
+    const mapW = map.width * map.resolution;
+    const mapH = map.height * map.resolution;
+    const usableW = Math.max(1, innerWidth - 40);
+    const usableH = Math.max(1, innerHeight - 90);
+    const base = Math.min(usableW / mapW, usableH / mapH);
+    const scale = base * zoom;
+    return {
+      scale,
+      cx: innerWidth / 2 + panX,
+      cy: innerHeight / 2 + panY,
+      centerX: map.origin.x + mapW / 2,
+      centerY: map.origin.y + mapH / 2,
+    };
+  }
 
-  // Free floor plane.
-  const planeGeo = new THREE.PlaneGeometry(w * res, h * res);
-  const planeMat = new THREE.MeshStandardMaterial({ color: 0xdddddd, side: THREE.DoubleSide });
-  const plane = new THREE.Mesh(planeGeo, planeMat);
-  plane.rotation.x = -Math.PI / 2;
-  plane.position.set(ox + w * res / 2, 0, oy + h * res / 2);
-  group.add(plane);
+  function worldToScreen(x, y, t) {
+    return [t.cx + (x - t.centerX) * t.scale,
+            t.cy - (y - t.centerY) * t.scale];
+  }
 
-  // One instanced mesh per occupied-source value: IR, vision, both, and toy.
-  const counts = { ir: 0, vision: 0, both: 0, toy: 0 };
-  for (const layer of LAYERS) {
-    const positions = [];
-    for (let r = 0; r < h; r++) {
-      for (let c = 0; c < w; c++) {
-        if (m.data[r * w + c] === layer.value) {
-          positions.push(ox + (c + 0.5) * res, oy + (r + 0.5) * res);
+  function drawRobot(t) {
+    const [sx, sy] = worldToScreen(robot.x, robot.y, t);
+    const radius = Math.max(6, Math.min(16, t.scale * 0.07));
+    ctx.fillStyle = '#ff33cc';
+    ctx.beginPath();
+    ctx.arc(sx, sy, radius, 0, 2 * Math.PI);
+    ctx.fill();
+
+    // ROS yaw is CCW from +X; canvas Y points down, so screen Y is -sin(yaw).
+    const dx = Math.cos(robot.yaw || 0);
+    const dy = -Math.sin(robot.yaw || 0);
+    const tipX = sx + dx * radius * 2.4;
+    const tipY = sy + dy * radius * 2.4;
+    ctx.strokeStyle = '#ff33cc';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(tipX, tipY);
+    ctx.stroke();
+
+    const angle = Math.atan2(tipY - sy, tipX - sx);
+    const head = radius * 0.9;
+    ctx.beginPath();
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(tipX - head * Math.cos(angle - 0.5),
+               tipY - head * Math.sin(angle - 0.5));
+    ctx.lineTo(tipX - head * Math.cos(angle + 0.5),
+               tipY - head * Math.sin(angle + 0.5));
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function updateInfo(counts) {
+    const waiting = map.waiting ? '  ·  waiting for /map' : '';
+    const robotText = robot
+      ? `  ·  robot (${robot.x.toFixed(2)}, ${robot.y.toFixed(2)}) `
+        + `${Math.round((robot.yaw || 0) * 180 / Math.PI)}\u00b0`
+      : '';
+    info.textContent = `Map ${map.width}\u00d7${map.height} @ ${map.resolution} m/cell`
+      + `  \u00b7  certain-free ${counts.certain}`
+      + `  \u00b7  probable ${counts.probable}`
+      + `  \u00b7  IR ${counts.ir}`
+      + `  \u00b7  vision ${counts.vision}`
+      + `  \u00b7  depth ${counts.depth}`
+      + `  \u00b7  agreement ${counts.both}`
+      + `  \u00b7  toy cells ${counts.toy}`
+      + `  \u00b7  toys ${toys.length}`
+      + robotText + waiting;
+  }
+
+  function draw() {
+    ctx.fillStyle = '#111111';
+    ctx.fillRect(0, 0, innerWidth, innerHeight);
+
+    const t = transform();
+    const cell = map.resolution * t.scale;
+    const [left, bottom] = worldToScreen(map.origin.x, map.origin.y, t);
+    const [right, top] = worldToScreen(
+      map.origin.x + map.width * map.resolution,
+      map.origin.y + map.height * map.resolution, t);
+
+    ctx.fillStyle = '#242424';
+    ctx.fillRect(left, top, right - left, bottom - top);
+
+    const data = map.data || [];
+    const sourceData = sources.data || [];
+    const counts = {
+      certain: 0, probable: 0, ir: 0, vision: 0, depth: 0, both: 0, toy: 0,
+    };
+    const size = Math.ceil(cell) + 0.5;
+    for (let r = 0; r < map.height; r++) {
+      for (let c = 0; c < map.width; c++) {
+        const index = r * map.width + c;
+        const value = data[index];
+        if (value === undefined || value === -1) continue;
+        const source = sourceData[index] || 0;
+        let color = null;
+        if (value === 100) {
+          color = SOURCE_COLORS.get(source) || '#cc3333';
+          const layer = SOURCE_LAYERS.find(item => item.value === source);
+          if (layer) counts[layer.key]++;
+        } else if (value === 0) {
+          color = '#e8e8e8';
+          counts.certain++;
+        } else if (value > 0 && value <= 99) {
+          color = probabilityColor(value);
+          counts.probable++;
         }
+        if (!color) continue;
+        ctx.fillStyle = color;
+        // Map row 0 is the lowest world Y. Canvas Y grows downward, so invert
+        // the row before drawing; otherwise obstacles appear mirrored across
+        // the robot's left/right axis.
+        ctx.fillRect(left + c * cell, bottom - (r + 1) * cell, size, size);
       }
     }
-    counts[layer.key] = positions.length / 2;
-    if (!positions.length) continue;
 
-    const height = res * layer.height;
-    const blockGeo = new THREE.BoxGeometry(res * 0.9, height, res * 0.9);
-    const blockMat = new THREE.MeshStandardMaterial({ color: layer.color });
-    const mesh = new THREE.InstancedMesh(blockGeo, blockMat, positions.length / 2);
-    const dummy = new THREE.Object3D();
-    for (let i = 0; i < positions.length / 2; i++) {
-      dummy.position.set(positions[i * 2], height / 2, positions[i * 2 + 1]);
-      dummy.updateMatrix();
-      mesh.setMatrixAt(i, dummy.matrix);
+    // Grid lines; coarsen when cells get too small to see individually.
+    const step = Math.max(1, Math.ceil(8 / cell));
+    ctx.beginPath();
+    for (let c = 0; c <= map.width; c += step) {
+      const x = left + c * cell;
+      ctx.moveTo(x, top);
+      ctx.lineTo(x, bottom);
     }
-    mesh.instanceMatrix.needsUpdate = true;
-    group.add(mesh);
-  }
+    for (let r = 0; r <= map.height; r += step) {
+      const y = top + r * cell;
+      ctx.moveTo(left, y);
+      ctx.lineTo(right, y);
+    }
+    ctx.strokeStyle = 'rgba(150, 150, 150, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(220, 220, 220, 0.75)';
+    ctx.strokeRect(left, top, right - left, bottom - top);
 
-  // Toy detections as bright green spheres above their occupied cells.
-  if (toys && toys.length) {
-    const toyRadius = Math.max(res * 1.5, 0.05);
-    const toyGeo = new THREE.SphereGeometry(toyRadius, 16, 12);
-    const toyMat = new THREE.MeshStandardMaterial({
-      color: 0x99ffbb,
-      emissive: 0x0a3a1a,
+    if (path.points && path.points.length) {
+      ctx.beginPath();
+      path.points.forEach((point, i) => {
+        const [x, y] = worldToScreen(point.x, point.y, t);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = '#3366ff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    toys.forEach(toy => {
+      const [x, y] = worldToScreen(toy.x, toy.y, t);
+      ctx.fillStyle = '#99ffbb';
+      ctx.beginPath();
+      ctx.arc(x, y, Math.max(4, Math.min(10, cell * 1.5)), 0, 2 * Math.PI);
+      ctx.fill();
     });
-    const mesh = new THREE.InstancedMesh(toyGeo, toyMat, toys.length);
-    const dummy = new THREE.Object3D();
-    toys.forEach((toy, i) => {
-      dummy.position.set(toy.x, Math.max(res * 2.5, 0.12), toy.y);
-      dummy.updateMatrix();
-      mesh.setMatrixAt(i, dummy.matrix);
-    });
-    mesh.instanceMatrix.needsUpdate = true;
-    group.add(mesh);
+
+    drawRobot(t);
+    updateInfo(counts);
   }
 
-  // Travelled path.
-  if (path && path.points && path.points.length) {
-    const pts = path.points.map(p => new THREE.Vector3(p.x, 0.05, p.y));
-    const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
-    const line = new THREE.Line(lineGeo, new THREE.LineBasicMaterial({ color: 0x3366ff }));
-    group.add(line);
+  function resizeCanvas() {
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    canvas.width = Math.max(1, Math.floor(innerWidth * dpr));
+    canvas.height = Math.max(1, Math.floor(innerHeight * dpr));
+    canvas.style.width = `${innerWidth}px`;
+    canvas.style.height = `${innerHeight}px`;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    draw();
   }
 
-  info.textContent = `Map ${w}\u00d7${h} @ ${res} m/cell`
-                   + `  \u00b7  IR ${counts.ir}`
-                   + `  \u00b7  vision ${counts.vision}`
-                   + `  \u00b7  both ${counts.both}`
-                   + `  \u00b7  toy cells ${counts.toy}`
-                   + `  \u00b7  toys ${toys ? toys.length : 0}`;
-}
+  async function fetchJSON(url) {
+    const response = await fetch(url, { cache: 'no-store' });
+    if (!response.ok) return null;
+    return response.json();
+  }
 
-let lastMapStamp = 0;
-let polling = false;
-let lastPoll = 0;
-const POLL_MS = 300;
-
-async function loop(now) {
-  if (!polling && now - lastPoll >= POLL_MS) {
+  async function poll() {
+    if (polling || nowTooSoon()) return;
     polling = true;
-    lastPoll = now;
+    lastPoll = performance.now();
     try {
-      const m = await fetchJSON('/map.json');
-      if (m && m.stamp != null && m.stamp !== lastMapStamp) {
-        lastMapStamp = m.stamp;
-        const path = await fetchJSON('/path.json');
-        const toys = await fetchJSON('/toys.json');
-        rebuildMap(m, path, toys ? toys.toys : []);
+      const [nextMap, nextSources, nextPath, nextToys, nextRobot] = await Promise.all([
+        fetchJSON('/map.json'),
+        fetchJSON('/sources.json'),
+        fetchJSON('/path.json'),
+        fetchJSON('/toys.json'),
+        fetchJSON('/robot.json'),
+      ]);
+      if (!nextMap) {
+        info.textContent = 'Map server unreachable; retrying\u2026';
+        return;
       }
-    } catch (e) {
-      info.textContent = 'Map server unreachable; retrying\u2026';
+      map = nextMap;
+      sources = (nextSources && nextSources.data) ? nextSources : DEFAULT_SOURCES;
+      path = nextPath || { points: [] };
+      toys = (nextToys && nextToys.toys) || [];
+      robot = nextRobot || robot;
+
+      const last = path.points.length ? path.points[path.points.length - 1] : null;
+      const key = [
+        Number(map.stamp || 0).toFixed(3),
+        map.waiting ? 'waiting' : 'live',
+        Number(sources.version || 0),
+        path.points.length,
+        last ? `${last.x.toFixed(3)},${last.y.toFixed(3)}` : '',
+        toys.length,
+        robot.x.toFixed(3), robot.y.toFixed(3),
+        Number(robot.yaw || 0).toFixed(3),
+      ].join('|');
+      if (key !== lastStateKey) {
+        lastStateKey = key;
+        draw();
+      }
+    } catch (error) {
+      info.textContent = `Map server unreachable; retrying\u2026 (${error.message})`;
     } finally {
       polling = false;
     }
   }
-  requestAnimationFrame(loop);
-}
-requestAnimationFrame(loop);
 
-addEventListener('resize', () => {
-  camera.aspect = innerWidth / innerHeight;
-  camera.updateProjectionMatrix();
-  renderer.setSize(innerWidth, innerHeight);
-});
+  function nowTooSoon() {
+    return performance.now() - lastPoll < POLL_MS;
+  }
+
+  canvas.addEventListener('pointerdown', event => {
+    dragging = true;
+    lastX = event.clientX;
+    lastY = event.clientY;
+    canvas.setPointerCapture(event.pointerId);
+  });
+  canvas.addEventListener('pointermove', event => {
+    if (!dragging) return;
+    panX += event.clientX - lastX;
+    panY += event.clientY - lastY;
+    lastX = event.clientX;
+    lastY = event.clientY;
+    draw();
+  });
+  canvas.addEventListener('pointerup', () => { dragging = false; });
+  canvas.addEventListener('pointercancel', () => { dragging = false; });
+  canvas.addEventListener('wheel', event => {
+    event.preventDefault();
+    const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
+    zoom = Math.max(0.25, Math.min(20, zoom * factor));
+    draw();
+  }, { passive: false });
+
+  document.getElementById('save').addEventListener('click', () => {
+    const link = document.createElement('a');
+    link.href = canvas.toDataURL('image/png');
+    const now = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}`
+      + `${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`
+      + `${pad(now.getSeconds())}`;
+    link.download = `dog-toy-map-${stamp}.png`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  });
+  document.getElementById('reset').addEventListener('click', () => {
+    zoom = 1.0;
+    panX = 0;
+    panY = 0;
+    draw();
+  });
+  addEventListener('resize', resizeCanvas);
+
+  resizeCanvas();
+  poll();
+  setInterval(poll, POLL_MS);
+})();

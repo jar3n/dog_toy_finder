@@ -9,3 +9,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 "$REPO_ROOT/scripts/start_yolo_service.sh"
 "$REPO_ROOT/scripts/start_stereo_service.sh"
+
+echo "Both host vision services are running:"
+echo "  detector: http://127.0.0.1:5006/health"
+echo "  depth:    http://127.0.0.1:5007/health"

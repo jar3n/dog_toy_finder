@@ -413,3 +413,40 @@ def sample_disparity(disparity, points=None, window=None, config=None):
     result["disparity_px"] = round(disparity_px, 4)
     result["depth_m"] = round(fx * baseline / disparity_px, 4)
     return result
+
+
+def sample_grid(disparity, points, config=None):
+    """Return one corrected disparity per requested pixel for a map grid.
+
+    Unlike :func:`sample_disparity`, which reduces all samples to one median,
+    this keeps every sample so the container can build a compact depth map.
+    Values are ``u_left - u_right`` with the principal-point offset removed,
+    matching the convention used by the mapping payload. Invalid or out-of-range
+    samples are returned as ``None`` but remain observed map cells.
+    """
+    if not isinstance(points, (list, tuple)) or not points:
+        raise ValueError("'points' must be a non-empty list of [u, v] pairs")
+    if len(points) > 5000:
+        raise ValueError("too many depth grid samples (maximum 5000)")
+    camera = (config or {}).get("camera", {}) if isinstance(config, dict) else {}
+    offset = float(camera.get("disparity_offset_px", 0.0))
+    limit = max_disparity(config)
+    array = np.asarray(disparity, dtype=float)
+    height, width = array.shape[:2]
+
+    values = []
+    for point in points:
+        u, v = _as_point(point)
+        x = min(width - 1, max(0, int(round(u))))
+        y = min(height - 1, max(0, int(round(v))))
+        corrected = float(array[y, x]) - offset
+        values.append(round(corrected, 4)
+                      if np.isfinite(corrected) and 0.0 < corrected <= limit
+                      else None)
+    return {
+        "sample_source": "depth_grid",
+        "sample_count": len(values),
+        "valid_count": sum(value is not None for value in values),
+        "disparity_offset_px": round(offset, 4),
+        "disparities": values,
+    }

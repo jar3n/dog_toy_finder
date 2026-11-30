@@ -5,9 +5,6 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Dog Toy Finder - Live Map</title>
 <link rel="stylesheet" href="/style.css">
-<script type="importmap">
-{ "imports": { "three": "/static/three.module.js" } }
-</script>
 </head>
 <body>
 <div id="bar">
@@ -20,12 +17,15 @@
 <div id="legend">
   <span class="swatch ir"></span>IR only &nbsp;
   <span class="swatch vision"></span>vision only &nbsp;
+  <span class="swatch depth"></span>depth only &nbsp;
   <span class="swatch both"></span>both sensors &nbsp;
   <span class="swatch toy"></span>toy (occupied)<br>
-  white = free floor &nbsp;&middot;&nbsp; bright green sphere = toy centre
+  dark grey = unknown &nbsp;&middot;&nbsp; white = free floor &nbsp;&middot;&nbsp; grey lines = map grid
+  &nbsp;&middot;&nbsp; bright green dot = toy centre
+  &nbsp;&middot;&nbsp; magenta arrow = robot position and heading
   &nbsp;&middot;&nbsp; blue line = path travelled
-  &nbsp;&middot;&nbsp; drag to orbit, scroll to zoom
+  &nbsp;&middot;&nbsp; drag to pan, scroll to zoom
 </div>
-<script type="module" src="/app.js"></script>
+<script src="/app.js"></script>
 </body>
 </html>

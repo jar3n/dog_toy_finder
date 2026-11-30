@@ -3,7 +3,8 @@
 The real ROS 2 sessions are replaced with in-memory fakes, so these tests run
 without rclpy, cameras, models, or robot motion. They cover tool registration,
 prompt text, the search-only scan contract, frontier queries, primitive-driven
-toy approach, and map-based arrival from IR/depth cells.
+toy approach, and source-based arrival from IR/depth/agreement cells on
+/map_sources aligned with /map geometry.
 """
 
 import math
@@ -136,7 +137,7 @@ class FakeGrid:
                 self.data[row * self.info.width + col] = 0
 
     def block(self, row, col):
-        self.data[row * self.info.width + col] = 70
+        self.data[row * self.info.width + col] = navigation.DEFINITE_OCCUPIED
 
     def mark(self, x, y, value):
         """Set one world-coordinate cell to an occupancy value."""
@@ -175,10 +176,11 @@ class FakeMover:
 
 
 class FakeRobot:
-    def __init__(self, pose=(0.0, 0.0, 0.0), grid=None):
+    def __init__(self, pose=(0.0, 0.0, 0.0), grid=None, source_map=None):
         self.pose_state = list(pose)
         self.mover = FakeMover(self.pose_state)
         self.grid_map = grid
+        self.source_map = source_map
 
     def ready(self, timeout=8.0):
         return True
@@ -188,6 +190,9 @@ class FakeRobot:
 
     def grid(self):
         return self.grid_map
+
+    def sources(self):
+        return self.source_map
 
 
 class VersionedFakeRobot(FakeRobot):
@@ -375,8 +380,10 @@ class SevenToolTests(unittest.TestCase):
         captured = {}
         original_plan = tools.navigation.plan_near_goal
         original_grid = robot.grid
+        original_sources = robot.source_map
         arrival_grid = FakeGrid()
         arrival_grid.data = list(robot.grid_map.data)
+        arrival_sources = FakeGrid()
 
         def spy_plan(*args, **kwargs):
             result = original_plan(*args, **kwargs)
@@ -385,21 +392,24 @@ class SevenToolTests(unittest.TestCase):
 
         original_straight = robot.mover.straight
 
-        def straight_then_map_cell(distance):
+        def straight_then_source_cell(distance):
             original_straight(distance)
             pose = robot.pose()
             cell_x = pose[0] + 0.12 * math.cos(pose[2])
             cell_y = pose[1] + 0.12 * math.sin(pose[2])
-            arrival_grid.mark(cell_x, cell_y, 85)
+            arrival_grid.mark(cell_x, cell_y, navigation.DEFINITE_OCCUPIED)
+            arrival_sources.mark(cell_x, cell_y, 85)
 
         tools.navigation.plan_near_goal = spy_plan
         robot.grid = lambda: arrival_grid
-        robot.mover.straight = straight_then_map_cell
+        robot.source_map = arrival_sources
+        robot.mover.straight = straight_then_source_cell
         try:
             out = tools.drive_to_toy()
         finally:
             tools.navigation.plan_near_goal = original_plan
             robot.grid = original_grid
+            robot.source_map = original_sources
             robot.mover.straight = original_straight
 
         self.assertIn("Arrival at the toy is confirmed by", out)
@@ -520,29 +530,43 @@ class SevenToolTests(unittest.TestCase):
         self.assertEqual(robot.mover.turns, [])
         self.assertEqual(robot.mover.straights, [])
 
-    def test_map_arrival_uses_ir_depth_cells_not_vision_memory(self):
+    def test_map_arrival_uses_source_labels_not_vision_memory_or_map_values(self):
         target = {"x": 0.3, "y": 0.0, "label": "green ball"}
-        robot = FakeRobot(grid=FakeGrid())
-        robot.grid_map.mark(0.3, 0.0, 60)  # toy marker: vision memory
-        self.assertIsNone(tools._sensor_map_arrival(robot, target))
-        robot.grid_map.mark(0.3, 0.0, 70)  # vision-only obstacle
+        robot = FakeRobot(grid=FakeGrid(), source_map=FakeGrid())
+        robot.grid_map.mark(0.3, 0.0, navigation.DEFINITE_OCCUPIED)
         self.assertIsNone(tools._sensor_map_arrival(robot, target))
 
-        robot.grid_map.mark(0.3, 0.0, 75)  # stereo depth
+        for value in (60, 70, 65):  # toy, vision obstacle, vision free
+            robot.source_map.mark(0.3, 0.0, value)
+            self.assertIsNone(tools._sensor_map_arrival(robot, target))
+
+        robot.source_map.mark(0.3, 0.0, 75)  # stereo depth source
         depth = tools._sensor_map_arrival(robot, target)
         self.assertIsNotNone(depth)
         self.assertEqual(depth["value"], 75)
         self.assertIn("stereo depth", tools._arrival_text(depth))
 
-        robot.grid_map.mark(0.3, 0.0, 85)  # multi-sensor agreement
+        robot.source_map.mark(0.3, 0.0, 85)  # multi-sensor agreement source
         agreement = tools._sensor_map_arrival(robot, target)
         self.assertEqual(agreement["value"], 85)
         self.assertIn("sensor agreement", tools._arrival_text(agreement))
 
+        robot.source_map.mark(0.3, 0.0, 100)  # IR source
+        ir = tools._sensor_map_arrival(robot, target)
+        self.assertEqual(ir["value"], 100)
+        self.assertIn("IR", tools._arrival_text(ir))
+
+        # Full occupancy probabilities on /map are never arrival labels.
+        robot.source_map.mark(0.3, 0.0, 0)
+        robot.grid_map.mark(0.3, 0.0, 75)
+        self.assertIsNone(tools._sensor_map_arrival(robot, target))
+        self.assertEqual(tools.SENSOR_MAP_VALUES, tools.SENSOR_SOURCE_VALUES)
+
     def test_map_arrival_requires_a_new_map_message(self):
         target = {"x": 0.3, "y": 0.0, "label": "green ball"}
-        robot = VersionedFakeRobot(grid=FakeGrid())
-        robot.grid_map.mark(0.3, 0.0, 100)
+        robot = VersionedFakeRobot(grid=FakeGrid(), source_map=FakeGrid())
+        robot.grid_map.mark(0.3, 0.0, navigation.DEFINITE_OCCUPIED)
+        robot.source_map.mark(0.3, 0.0, 100)
         self.assertIsNone(tools._sensor_map_arrival(robot, target, 0))
         robot.grid_seq = 1
         evidence = tools._sensor_map_arrival(robot, target, 0)

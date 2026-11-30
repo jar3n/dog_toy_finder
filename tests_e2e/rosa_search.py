@@ -5,7 +5,8 @@ the full LangChain/ROSA stack, then drives the real RobotSession, Mover, and
 VisionSession through fake ROS nodes.
 
   MODE=scan   one toy seen; scan only searches, then drive_to_toy() approaches
-              with primitives and a fresh IR/depth cell in /map confirms arrival
+              with primitives and a fresh IR/depth/agreement source on
+              /map_sources confirms arrival
   MODE=multi  a labelled toy from a comma-separated target list
   MODE=none   no toy visible; find_nearest_frontier() reports a frontier,
               the agent drives to it with primitives, then scans again
@@ -141,8 +142,8 @@ else:
     print("drive_to_toy ->", approach[:300], flush=True)
     check("map confirmed arrival",
           "Arrival at the toy is confirmed by fresh /map" in approach)
-    check("arrival used IR/depth map cell",
-          "sensor agreement" in approach and "value 85" in approach)
+    check("arrival used IR/depth agreement source",
+          "sensor agreement" in approach and "85" in approach)
     check("arrival did not use the IR veto",
           "IR safety veto fired" not in approach)
     check("toy approach moved the robot",

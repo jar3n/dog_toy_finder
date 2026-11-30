@@ -3,9 +3,9 @@
 These run the deterministic search nodes (`autonomous_search`, `toy_search`)
 and the ROSA `scan` / `find_nearest_frontier()` / `drive_to_toy()` workflow
 (search only, info-only frontier reporting, and a footprint-safe D* Lite toy
-approach driven by motion primitives with arrival confirmed by an IR/depth cell
-in `/map`) against a
-**fake robot**, **fake `/map`**,
+approach driven by motion primitives with arrival confirmed by an IR/depth/
+agreement label on `/map_sources`) against a
+**fake robot**, **fake `/map` and `/map_sources`**,
 and **scripted fake vision**, so no hardware, cameras, or vision pipeline are
 needed. The fake robot integrates `/cmd_vel_auto` (the Mover input) into
 `/odometry/filtered`; the fake vision answers `/vision/ask` from a script.
@@ -49,7 +49,7 @@ docker run --rm --network host -v .:/workspace \
 | `notfound` | Toy never appears: full 4-side coverage, `found=False` |
 | `findall` | Two distinct toys found; keeps sweeping (no early exit); exactly two CSV found rows |
 | `multitarget` | `target="red ball,blue bone"`: only the visible kind is found, labelled correctly |
-| `rosa_scan` | ROSA `scan("green ball")` takes eight stereo-pair stops without driving; `drive_to_toy()` approaches with primitives and a fresh IR/depth cell in `/map` confirms arrival |
+| `rosa_scan` | ROSA `scan("green ball")` takes eight stereo-pair stops without driving; `drive_to_toy()` approaches with primitives and a fresh IR/depth/agreement source on `/map_sources` confirms arrival |
 | `rosa_multi` | ROSA `scan("red ball,blue bone")` keeps the visible toy's label, then `drive_to_toy()` approaches it with primitives |
 | `rosa_none` | Nothing visible in `scan()`; `find_nearest_frontier()` reports a `/map` frontier without moving, a primitive drives there, then a second scan still finds nothing |
 

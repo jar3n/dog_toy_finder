@@ -1,17 +1,20 @@
-"""Live 3D browser view of the robot's map.
+"""Live 2D browser view of the robot's map.
 
-Subscribes to /map (nav_msgs/OccupancyGrid), /tracked_path (nav_msgs/Path), and
-/detected_toys (geometry_msgs/PoseArray) and serves a self-refreshing page on
-port 8765. The page itself lives in `web/` (HTML, CSS, and JavaScript);
-vendored Three.js files live in `static/`. Python only publishes the map data
-and serves those files.
+Subscribes to /map (nav_msgs/OccupancyGrid), /map_sources
+(std_msgs/Int8MultiArray), /tracked_path (nav_msgs/Path), /detected_toys
+(geometry_msgs/PoseArray), and /odometry/filtered (nav_msgs/Odometry), then
+serves a self-refreshing page on port 8765. The page draws the occupancy
+probability ramp, obstacle provenance colours, travelled path, toy markers,
+and the robot's current position and heading. The page itself lives in `web/`
+(HTML, CSS, and JavaScript) and uses Canvas2D only, with no WebGL, Three.js, or
+third-party JavaScript dependency. Python only serves the map data and files.
 
 The page has a **Save PNG** button that downloads the current view to the
 computer running the browser, and a **Reset view** button for the camera.
 
 The server binds to 0.0.0.0, so any computer on the same network can open it
-at http://<this-computer-ip>:8765. Three.js is served from the package itself,
-so the viewing computer does not need internet access. This is the only
+at http://<this-computer-ip>:8765. All page assets are served from the package
+itself, so the viewing computer does not need internet access. This is the only
 supported map viewer; it replaces the former terminal (ASCII) and PGM/YAML
 export tools.
 
@@ -22,6 +25,7 @@ Usage:
 """
 
 import json
+import math
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,9 +33,10 @@ from pathlib import Path as FilePath
 
 import rclpy
 from geometry_msgs.msg import PoseArray
-from nav_msgs.msg import OccupancyGrid, Path
+from nav_msgs.msg import Odometry, OccupancyGrid, Path
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from std_msgs.msg import Int8MultiArray
 
 
 WEB_DIR = FilePath(__file__).resolve().parent / "web"
@@ -67,17 +72,34 @@ class MapWebServer(Node):
     def __init__(self):
         super().__init__("map_webserver")
         self.declare_parameter("port", 8765)
+        self.declare_parameter("resolution", 0.05)
+        self.declare_parameter("width", 200)
+        self.declare_parameter("height", 200)
+        self.declare_parameter("origin_x", -5.0)
+        self.declare_parameter("origin_y", -5.0)
         self.port = int(self.get_parameter("port").value)
+        self.resolution = float(self.get_parameter("resolution").value)
+        self.width = int(self.get_parameter("width").value)
+        self.height = int(self.get_parameter("height").value)
+        self.origin_x = float(self.get_parameter("origin_x").value)
+        self.origin_y = float(self.get_parameter("origin_y").value)
         self._lock = threading.Lock()
         self._map = None
+        self._sources = None
+        self._sources_version = 0
         self._path = None
         self._toys = None
+        self._robot = None
 
         self.create_subscription(OccupancyGrid, "/map", self.on_map,
+                                 qos_profile_sensor_data)
+        self.create_subscription(Int8MultiArray, "/map_sources", self.on_sources,
                                  qos_profile_sensor_data)
         self.create_subscription(Path, "/tracked_path", self.on_path,
                                  qos_profile_sensor_data)
         self.create_subscription(PoseArray, "/detected_toys", self.on_toys,
+                                 qos_profile_sensor_data)
+        self.create_subscription(Odometry, "/odometry/filtered", self.on_robot,
                                  qos_profile_sensor_data)
 
         # Bind the requested port; if it is already in use (e.g. a stale
@@ -138,8 +160,14 @@ class MapWebServer(Node):
                     with node._lock:
                         data = node._map
                     if data is None:
-                        self._send(404, b"no map yet")
-                        return
+                        data = node.empty_map()
+                    self._send(200, json.dumps(data).encode("utf-8"),
+                               "application/json")
+                elif path == "/sources.json":
+                    with node._lock:
+                        data = node._sources
+                    if data is None:
+                        data = node.empty_sources()
                     self._send(200, json.dumps(data).encode("utf-8"),
                                "application/json")
                 elif path == "/path.json":
@@ -154,6 +182,13 @@ class MapWebServer(Node):
                         data = node._toys
                     if data is None:
                         data = {"toys": []}
+                    self._send(200, json.dumps(data).encode("utf-8"),
+                               "application/json")
+                elif path == "/robot.json":
+                    with node._lock:
+                        data = node._robot
+                    if data is None:
+                        data = node.origin_robot()
                     self._send(200, json.dumps(data).encode("utf-8"),
                                "application/json")
                 elif path.startswith("/static/"):
@@ -171,6 +206,31 @@ class MapWebServer(Node):
 
         return Handler
 
+    def empty_map(self):
+        """Return a visible unknown grid before the first /map message."""
+        return {
+            "stamp": 0.0,
+            "waiting": True,
+            "resolution": self.resolution,
+            "width": self.width,
+            "height": self.height,
+            "origin": {"x": self.origin_x, "y": self.origin_y},
+            "data": [-1] * (self.width * self.height),
+        }
+
+    def empty_sources(self):
+        """Return source labels 0 until the first /map_sources message."""
+        return {
+            "version": 0,
+            "waiting": True,
+            "data": [0] * (self.width * self.height),
+        }
+
+    @staticmethod
+    def origin_robot():
+        """Return the odometry origin until the first pose arrives."""
+        return {"stamp": 0.0, "waiting": True, "x": 0.0, "y": 0.0, "yaw": 0.0}
+
     def on_map(self, msg):
         info = msg.info
         with self._lock:
@@ -181,6 +241,15 @@ class MapWebServer(Node):
                 "height": info.height,
                 "origin": {"x": info.origin.position.x,
                            "y": info.origin.position.y},
+                "data": list(msg.data),
+            }
+
+    def on_sources(self, msg):
+        with self._lock:
+            self._sources_version += 1
+            self._sources = {
+                "version": self._sources_version,
+                "waiting": False,
                 "data": list(msg.data),
             }
 
@@ -197,6 +266,21 @@ class MapWebServer(Node):
             toys.append({"x": pose.position.x, "y": pose.position.y})
         with self._lock:
             self._toys = {"toys": toys}
+
+    def on_robot(self, msg):
+        q = msg.pose.pose.orientation
+        yaw = math.atan2(
+            2.0 * (q.w * q.z + q.x * q.y),
+            1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+        )
+        p = msg.pose.pose.position
+        with self._lock:
+            self._robot = {
+                "stamp": msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
+                "x": p.x,
+                "y": p.y,
+                "yaw": yaw,
+            }
 
     def destroy_node(self):
         try:

@@ -164,6 +164,21 @@ class HostServiceTests(unittest.TestCase):
                                             "depth_m": 1.0}),
         )
 
+    def _patch_grid_backend(self):
+        return (
+            mock.patch.object(service.dense_stereo, "load_model",
+                              return_value=(dense_stereo.LITE_ANY_STEREO,
+                                            object())),
+            mock.patch.object(service.dense_stereo, "disparity_map",
+                              return_value=np.full((240, 320), 20.0,
+                                                   dtype=np.float32)),
+            mock.patch.object(service.dense_stereo, "sample_grid",
+                              return_value={"sample_source": "depth_grid",
+                                            "sample_count": 2,
+                                            "valid_count": 2,
+                                            "disparities": [20.0, 21.0]}),
+        )
+
     def test_depth_sends_both_eyes_and_sampling_request(self):
         load, disparity, sample = self._patch_backend()
         with load, disparity as disparity_mock, sample as sample_mock:
@@ -194,6 +209,42 @@ class HostServiceTests(unittest.TestCase):
         self.assertEqual(load_mock.call_count, 1,
                          "the model must load only once per service process")
         self.assertEqual(disparity_mock.call_count, 2)
+
+    def test_depth_grid_returns_each_pixel_without_median_sampling(self):
+        load, disparity, grid = self._patch_grid_backend()
+        with mock.patch.object(service.dense_stereo, "sample_disparity") \
+                as median, load, disparity as disparity_mock, grid as grid_mock:
+            name, result = service.depth_grid({
+                "images": [_jpeg(), _jpeg()],
+                "points": [[100, 120], [101, 120]],
+                "fx": 250.0, "baseline_m": 0.08,
+            })
+        self.assertEqual(name, "fake-stereo")
+        self.assertEqual(result["disparities"], [20.0, 21.0])
+        median.assert_not_called()
+        self.assertEqual(grid_mock.call_args.kwargs["points"],
+                         [[100, 120], [101, 120]])
+        self.assertEqual(
+            grid_mock.call_args.kwargs["config"]["camera"]["fx"], 250.0)
+        self.assertEqual(disparity_mock.call_args.args[2].shape, (240, 320, 3))
+
+    def test_depth_grid_http_round_trip_with_container_client(self):
+        load, disparity, grid = self._patch_grid_backend()
+        with load, disparity, grid as grid_mock:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), service.Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            url = "http://127.0.0.1:%d" % server.server_port
+            config = vision_config.load_config()
+            with mock.patch.dict(os.environ, {"STEREO_SERVICE_URL": url}):
+                result = depth_client.sample_grid(
+                    _jpeg_bytes(), _jpeg_bytes(), [[10, 20], [11, 20]], config)
+        self.assertEqual(result["model"], "fake-stereo")
+        self.assertEqual(result["disparities"], [20.0, 21.0])
+        self.assertEqual(grid_mock.call_args.kwargs["points"],
+                         [[10, 20], [11, 20]])
 
     def test_unload_releases_loaded_depth_model(self):
         load, disparity, sample = self._patch_backend()
@@ -290,6 +341,8 @@ class HostServiceTests(unittest.TestCase):
             service.depth({"images": [_jpeg()]})
         with self.assertRaises(ValueError):
             service.depth({"images": [_jpeg(), _jpeg()]})
+        with self.assertRaises(ValueError):
+            service.depth_grid({"images": [_jpeg(), _jpeg()]})
 
 
 if __name__ == "__main__":

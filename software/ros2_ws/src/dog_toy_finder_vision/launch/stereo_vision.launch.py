@@ -237,6 +237,9 @@ def _launch_setup(context):
             "pipeline": _arg(context, "pipeline"),
             "yolo_service_url": _arg(context, "yolo_service_url"),
             "stereo_service_url": _arg(context, "stereo_service_url"),
+            "poll_enable": _bool_arg(context, "poll_enable"),
+            "poll_period": float(_arg(context, "poll_period")),
+            "poll_target": _arg(context, "poll_target"),
         }],
     )
 
@@ -299,6 +302,15 @@ def generate_launch_description():
         DeclareLaunchArgument("stereo_service_url", default_value="",
                               description="Host dense-stereo depth service URL "
                                           "(default: $STEREO_SERVICE_URL / YAML / http://localhost:5007)"),
+        DeclareLaunchArgument("poll_enable", default_value="true",
+                              description="Continuously refresh the map from the "
+                                          "host depth service, without detection"),
+        DeclareLaunchArgument("poll_period", default_value="2.0",
+                              description="Minimum seconds between automatic "
+                                          "depth-only map refreshes"),
+        DeclareLaunchArgument("poll_target", default_value="",
+                              description="Legacy, ignored: background polls "
+                                          "never detect a toy"),
 
         # --- stereo_image_proc tuning ---
         DeclareLaunchArgument("approximate_sync", default_value="true",

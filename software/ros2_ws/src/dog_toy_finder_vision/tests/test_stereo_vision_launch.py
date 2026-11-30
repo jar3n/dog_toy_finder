@@ -32,6 +32,7 @@ def _launch_context(config_path, overrides=None):
         approximate_sync="true", use_color="true", stereo_algorithm="0",
         min_disparity="0", disparity_range="64",
         pipeline="", yolo_service_url="", stereo_service_url="",
+        poll_enable="true", poll_period="2.0", poll_target="red ball",
     )
     values.update(overrides or {})
     context = LaunchContext()
@@ -130,3 +131,23 @@ def test_stereo_image_proc_bool_params_are_booleans(tmp_path):
     assert [item["approximate_sync"] for item in params] == [True, True]
     assert params[0]["use_system_default_qos"] is False
     assert params[1]["use_color"] is False
+
+
+def test_vision_node_forwards_background_poll_params(tmp_path):
+    path = tmp_path / "vision.yaml"
+    path.write_text(yaml.safe_dump({"camera": {}}))
+
+    module = _load_module()
+    context = _launch_context(
+        str(path), {"vision": "true", "poll_enable": "false",
+                    "poll_period": "3.5", "poll_target": "blue bone"})
+    nodes = [entity for entity in module._launch_setup(context)
+             if isinstance(entity, Node)
+             and entity.node_executable == "vision_node"]
+    assert len(nodes) == 1
+
+    raw = nodes[0]._Node__parameters[0]
+    params = {list(key)[0].text: value for key, value in raw.items()}
+    assert params["poll_enable"] is False
+    assert params["poll_period"] == 3.5
+    assert params["poll_target"] == "blue bone"

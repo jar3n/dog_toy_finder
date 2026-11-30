@@ -93,6 +93,27 @@ class SampleTests(unittest.TestCase):
                                     {"sample_source": "mask_pixels",
                                      "points": [[1, 2]]}, self.config)
 
+    def test_sample_grid_posts_depth_grid_endpoint(self):
+        payload = {"model": "fast", "sample_count": 2, "valid_count": 2,
+                   "disparities": [20.0, 21.0]}
+        with mock.patch.object(depth_client.urllib.request, "urlopen",
+                               return_value=_Response(payload)) as urlopen:
+            result = depth_client.sample_grid(
+                b"left", b"right", [[1, 2], [3, 4]], self.config)
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "http://host:5007/depth_grid")
+        self.assertEqual(request.method, "POST")
+        body = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(body["points"], [[1, 2], [3, 4]])
+        self.assertEqual(result["disparities"], [20.0, 21.0])
+
+    def test_sample_grid_rejects_reply_without_disparities(self):
+        with mock.patch.object(depth_client.urllib.request, "urlopen",
+                               return_value=_Response({"model": "fast"})):
+            with self.assertRaisesRegex(RuntimeError, "disparities"):
+                depth_client.sample_grid(
+                    b"left", b"right", [[1, 2]], self.config)
+
 
 if __name__ == "__main__":
     unittest.main()

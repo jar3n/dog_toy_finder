@@ -5,10 +5,12 @@ The agent sees ``forward``, ``reverse``, ``turn_left``, ``turn_right``,
 made with the four motion primitives; ``scan`` is the only tool that moves on
 its own, as an eight-stop sweep. A scan records both the toy position and any
 vision obstacle position, but does not drive or aim. ``find_nearest_frontier``
-reports the nearest footprint-safe free/unknown boundary on /map without
+reports the nearest footprint-safe known/unknown boundary on /map without
 moving. ``drive_to_toy`` follows a footprint-safe route by calling the same
 primitive implementations as ``forward``/``turn_left``/etc.; arrival is decided
-from a fresh IR/depth-derived occupied cell in the mapper's /map grid. Fresh
+from a fresh IR/depth/agreement provenance cell in the mapper's /map_sources
+layer, aligned with /map geometry. /map carries occupancy probabilities, not
+source labels; its 75/85 values are traversable risks, not arrival evidence. Fresh
 stereo-pair capture, vision interpretation, planning, and hidden toy/obstacle
 state stay behind the tools.
 Every argument is validated, every move is approved by default, and each
@@ -43,10 +45,13 @@ FRONTIER_MIN_DISTANCE = 0.35  # m: do not explore back into the current cell
 TOY_STOP_DISTANCE = 0.45      # m: approach close enough for map-based arrival
 LEG_TOLERANCE = 0.05      # m / deg: skip negligible primitive steps
 
-# /map values written by the occupancy mapper from real sensor observations
-# (map_storage.py). Toy markers (60) and vision-only cells (70) are memory, not
-# arrival evidence; IR, stereo depth, and sensor agreement are.
-SENSOR_MAP_VALUES = frozenset((75, 85, 100))  # depth only, agreement, IR only
+# /map_sources provenance labels written by the occupancy mapper from real
+# sensor observations (map_storage.py). Values 75/85/100 are depth, sensor
+# agreement, and IR evidence. Toy markers (60), vision obstacles (70), and
+# vision-free (65) are memory or mere risk, not arrival evidence. /map now holds
+# full occupancy probabilities, so 75/85 there are traversable risks.
+SENSOR_SOURCE_VALUES = frozenset((75, 85, 100))
+SENSOR_MAP_VALUES = SENSOR_SOURCE_VALUES  # backwards-compatible alias
 ARRIVAL_MAP_RADIUS = 0.60    # m: sensor cell must be near both robot and toy
 MAP_ARRIVAL_TIMEOUT = 2.0    # s: wait for the mapper's periodic /map publish
 MAP_POLL_INTERVAL = 0.20     # s: poll cadence while waiting for a new grid
@@ -395,15 +400,18 @@ def _grid_version(robot):
 
 
 def _sensor_map_arrival(robot, target, since_version=None):
-    """Find a fresh IR/depth map cell beside both the robot and the toy.
+    """Find a fresh IR/depth/agreement source cell beside robot and toy.
 
-    The occupancy mapper writes cells from IR (100), stereo depth (75), and
-    sensor agreement (85). Vision-only toy markers (60, 70) are excluded: they
-    are memory from an earlier scan, not fresh arrival evidence.
+    Provenance comes from /map_sources: 100 is IR, 75 is stereo depth, and 85 is
+    sensor agreement. /map supplies the grid geometry and occupancy
+    probabilities; its values are never treated as source labels. Vision-only
+    toy markers (60), vision obstacles (70), and vision-free (65) are excluded
+    because they are memory or mere risk, not fresh arrival evidence.
     """
     grid = robot.grid() if hasattr(robot, "grid") else None
+    sources = robot.sources() if hasattr(robot, "sources") else None
     pose = robot.pose()
-    if grid is None or pose is None:
+    if grid is None or sources is None or pose is None:
         return None
     if since_version is not None:
         version = _grid_version(robot)
@@ -412,18 +420,22 @@ def _sensor_map_arrival(robot, target, since_version=None):
     meta = navigation._meta(grid)
     if meta is None:
         return None
+    width, height = int(meta["width"]), int(meta["height"])
+    source_data = getattr(sources, "data", None)
+    if source_data is None or len(source_data) < width * height:
+        return None
     centre_cell = navigation.world_to_cell(grid, pose[0], pose[1])
     if centre_cell is None:
         return None
 
     span = max(1, int(math.ceil(ARRIVAL_MAP_RADIUS / meta["resolution"])))
-    width, height = int(meta["width"]), int(meta["height"])
     for row in range(max(0, centre_cell[0] - span),
                      min(height, centre_cell[0] + span + 1)):
         for col in range(max(0, centre_cell[1] - span),
                          min(width, centre_cell[1] + span + 1)):
-            value = int(grid.data[row * width + col])
-            if value not in SENSOR_MAP_VALUES:
+            index = row * width + col
+            value = int(source_data[index])
+            if value not in SENSOR_SOURCE_VALUES:
                 continue
             cell_xy = navigation.cell_center(grid, row, col)
             if cell_xy is None:
@@ -447,7 +459,7 @@ def _sensor_map_arrival(robot, target, since_version=None):
 
 
 def _wait_for_map_arrival(robot, target, since_version):
-    """Poll /map briefly for a new sensor cell beside robot and toy."""
+    """Poll briefly for a new /map_sources cell beside robot and toy."""
     version = _grid_version(robot)
     if version is None:
         # Fakes without a message counter have no publish delay to wait out.
@@ -463,12 +475,16 @@ def _wait_for_map_arrival(robot, target, since_version):
 
 
 def _arrival_text(evidence) -> str:
-    """Describe the map evidence that confirmed arrival."""
+    """Describe the /map_sources provenance cell that confirmed arrival.
+
+    ``evidence['value']`` is the source label (75 depth, 85 agreement, 100 IR)
+    at the /map-aligned row and column, not an occupancy probability.
+    """
     sources = {75: "stereo depth", 85: "sensor agreement", 100: "IR"}
     source = sources.get(evidence["value"], "sensor")
     return (
-        "fresh /map %s cell (value %d at row %d, col %d), %.2f m from the robot "
-        "and %.2f m from the recorded toy"
+        "fresh /map_sources %s cell (source value %d at row %d, col %d), "
+        "%.2f m from the robot and %.2f m from the recorded toy"
         % (source, evidence["value"], evidence["row"], evidence["col"],
            evidence["robot_distance_m"], evidence["toy_distance_m"])
     )
@@ -478,8 +494,9 @@ def _arrival_text(evidence) -> str:
 def find_nearest_frontier() -> str:
     """Report the nearest reachable /map frontier without moving the robot.
 
-    The nearest footprint-safe boundary between known-free and unknown space is
-    reported with its bearing and a suggested sequence of motion primitives.
+    The nearest footprint-safe boundary between known/traversable space (0..99)
+    and unknown space is reported with its bearing and a suggested sequence of
+    motion primitives.
     No motor command is issued: use turn_left, turn_right, and forward to reach
     the frontier, then call scan(target) again with the same target.
     """
@@ -559,10 +576,12 @@ def drive_to_toy() -> str:
 
     A footprint-safe route is planned from the recorded toy position, then
     executed with the same forward and turn primitives the agent calls
-    directly. Arrival is confirmed from the occupancy mapper: a fresh IR,
-    stereo-depth, or sensor-agreement cell on /map must appear beside both the
-    robot and the recorded toy. The Pico's IR forward veto still protects the
-    motors, but it is no longer the arrival signal.
+    directly. Arrival is confirmed from the occupancy mapper's /map_sources
+    provenance layer: a fresh IR (100), stereo-depth (75), or sensor-agreement
+    (85) source cell aligned with /map must appear beside both the robot and the
+    recorded toy. /map itself holds occupancy probabilities, so its 75/85 cells
+    are traversable risks, not arrival evidence. The Pico's IR forward veto
+    still protects the motors, but it is no longer the arrival signal.
     """
     robot, error = _ready_or_error()
     if error is not None:

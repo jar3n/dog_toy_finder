@@ -1,4 +1,4 @@
-"""Pure-Python tests for ROSA's clearance-aware occupancy-grid planner."""
+"""Pure-Python tests for ROSA's probability-aware occupancy-grid planner."""
 
 import math
 import sys
@@ -44,7 +44,7 @@ class _Grid:
         self.data[row * self.info.width + col] = value
 
     def block(self, row, col):
-        self.set(row, col, 70)
+        self.set(row, col, navigation.DEFINITE_OCCUPIED)
 
 
 class NavigationTests(unittest.TestCase):
@@ -286,6 +286,93 @@ class NavigationTests(unittest.TestCase):
         planning = navigation._PlanningMap(overlaid, SMALL_FOOTPRINT)
         for row, col in detour:
             self.assertFalse(planning.blocked_at(row, col))
+
+    def test_probability_cells_are_traversable_but_less_preferred(self):
+        grid = _Grid(10, 10, 0.1)
+        for row in range(10):
+            for col in range(10):
+                grid.set(row, col, navigation.FREE)
+        for col, value in ((1, 60), (2, 70), (3, 90)):
+            grid.set(0, col, value)
+        grid.block(9, 9)  # 100 is the only definite occupied value
+
+        planning = navigation._PlanningMap(grid, SMALL_FOOTPRINT)
+        for col in (1, 2, 3):
+            self.assertTrue(planning.traversable_at(0, col))
+            self.assertFalse(planning.blocked_at(0, col))
+        self.assertTrue(planning.blocked_at(9, 9))
+        self.assertFalse(planning.traversable_at(9, 9))
+
+        planner = navigation.DStarLitePlanner(planning, (9, 0), (0, 0))
+        costs = [
+            planner._step_cost(planning, (0, col)) for col in (0, 1, 2, 3)
+        ]
+        self.assertTrue(all(math.isfinite(cost) for cost in costs))
+        self.assertLess(costs[0], costs[1])
+        self.assertLess(costs[1], costs[2])
+        self.assertLess(costs[2], costs[3])
+        self.assertTrue(math.isinf(planner._step_cost(planning, (9, 9))))
+
+        scores = [
+            navigation._clearance_score(1.0, planning, 0, col)
+            for col in (0, 1, 2, 3)
+        ]
+        self.assertLess(scores[0], scores[1])
+        self.assertLess(scores[1], scores[2])
+        self.assertLess(scores[2], scores[3])
+
+    def test_nearest_free_accepts_probable_free_but_not_unknown_or_occupied(self):
+        grid = _Grid(5, 5, 0.1)
+        grid.set(2, 2, 90)
+        grid.set(1, 1, navigation.UNKNOWN)
+        grid.block(3, 3)
+        self.assertEqual(navigation._nearest_free(grid, (1, 1)), (2, 2))
+        self.assertEqual(navigation._nearest_free(grid, (3, 3)), (2, 2))
+
+    def test_line_clear_only_rejects_definite_occupied_cells(self):
+        grid = _Grid(5, 5, 0.1)
+        for row in range(5):
+            for col in range(5):
+                grid.set(row, col, navigation.FREE)
+        grid.set(2, 2, 90)
+        planning = navigation._PlanningMap(grid, SMALL_FOOTPRINT)
+        self.assertTrue(navigation._line_clear(planning, (0, 2), (4, 2)))
+
+        grid.set(2, 2, navigation.DEFINITE_OCCUPIED)
+        planning = navigation._PlanningMap(grid, SMALL_FOOTPRINT)
+        self.assertFalse(navigation._line_clear(planning, (0, 2), (4, 2)))
+
+    def test_frontiers_can_use_probable_free_cells(self):
+        grid = _Grid(20, 20, 0.1, -1.0, -1.0)
+        for row in range(6, 17):
+            for col in range(6, 17):
+                grid.set(row, col, 90)  # probabilistic free, e.g. 90 floor
+        plan = navigation.plan_to_frontier(
+            grid, (0.0, 0.0, 0.0), min_distance=0.2
+        )
+        self.assertIsNotNone(plan)
+        row, col = navigation.world_to_cell(grid, *plan["goal"])
+        self.assertEqual(grid.data[row * grid.info.width + col], 90)
+        path = navigation.d_star_lite(
+            grid, (10, 10), (row, col), footprint=SMALL_FOOTPRINT
+        )
+        self.assertTrue(path)
+        for path_row, path_col in path:
+            self.assertEqual(
+                grid.data[path_row * grid.info.width + path_col], 90
+            )
+
+    def test_overlay_obstacles_writes_definite_occupied(self):
+        grid = _Grid(6, 6, 0.1)
+        for row in range(6):
+            for col in range(6):
+                grid.set(row, col, navigation.FREE)
+        overlaid = navigation.overlay_obstacles(grid, [(0.25, 0.25)])
+        row, col = navigation.world_to_cell(grid, 0.25, 0.25)
+        index = row * grid.info.width + col
+        self.assertEqual(overlaid.data[index], navigation.DEFINITE_OCCUPIED)
+        planning = navigation._PlanningMap(overlaid, SMALL_FOOTPRINT)
+        self.assertTrue(planning.blocked_at(row, col))
 
 
 if __name__ == "__main__":

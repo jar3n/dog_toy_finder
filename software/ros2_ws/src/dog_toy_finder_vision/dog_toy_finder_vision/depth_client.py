@@ -76,11 +76,8 @@ def configure(config):
     return body
 
 
-def sample(left_jpeg, right_jpeg, sample_spec, config):
-    """Return the host's depth sampling result for one rectified pair."""
-    url = service_url(config).rstrip("/") + "/depth"
-    timeout = float(vision_config.get(
-        config, "stereo-net", "timeout_s", default=180))
+def _depth_payload(left_jpeg, right_jpeg, sample_spec, config):
+    """Build the shared request body for both depth endpoints."""
     camera = config.get("camera", {}) if isinstance(config, dict) else {}
     payload = {
         "images": [base64.b64encode(jpeg).decode("ascii")
@@ -95,6 +92,14 @@ def sample(left_jpeg, right_jpeg, sample_spec, config):
         "points": sample_spec.get("points"),
         "window": sample_spec.get("window"),
     }
+    return payload
+
+
+def _post(endpoint, payload, config):
+    """POST one JSON payload to the host service and validate its reply."""
+    url = service_url(config).rstrip("/") + endpoint
+    timeout = float(vision_config.get(
+        config, "stereo-net", "timeout_s", default=180))
     request = urllib.request.Request(
         url, data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"}, method="POST")
@@ -115,6 +120,25 @@ def sample(left_jpeg, right_jpeg, sample_spec, config):
     if not isinstance(body, dict) or "error" in body:
         raise RuntimeError("Stereo depth service at %s returned %r"
                            % (url, body))
+    return body
+
+
+def sample(left_jpeg, right_jpeg, sample_spec, config):
+    """Return the host's median depth sampling result for one rectified pair."""
+    return _post("/depth",
+                 _depth_payload(left_jpeg, right_jpeg, sample_spec, config),
+                 config)
+
+
+def sample_grid(left_jpeg, right_jpeg, points, config):
+    """Return one corrected disparity per grid point, with no toy detection."""
+    body = _post("/depth_grid",
+                 _depth_payload(left_jpeg, right_jpeg,
+                                {"points": points}, config),
+                 config)
+    disparities = body.get("disparities")
+    if not isinstance(disparities, list):
+        raise RuntimeError("Stereo depth grid reply has no 'disparities' list")
     return body
 
 

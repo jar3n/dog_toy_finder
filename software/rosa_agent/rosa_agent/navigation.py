@@ -1,26 +1,29 @@
 """Pure-Python occupancy-grid helpers for ROSA exploration and approach.
 
-The mapping node publishes an ``nav_msgs/OccupancyGrid`` on ``/map`` where -1 is
-unknown, 0 is driven free space, and positive values are marked obstacles or
-toys. This module turns that grid into reachable frontiers and obstacle-free
-waypoints. It has no ROS imports so the logic can be unit-tested without a
-running graph.
+The mapping node publishes an ``nav_msgs/OccupancyGrid`` on ``/map`` using full
+occupancy probabilities: -1 is unknown, 0 is certainly free, 1..99 are probably
+free with higher values meaning more occupancy risk, and 100 is definitely
+occupied. This module turns that grid into reachable frontiers and
+obstacle-free waypoints. It has no ROS imports so the logic can be unit-tested
+without a running graph.
 
 The planner is designed for a robot dropped into an unmapped, changing space:
 
-* Known obstacles are inflated by the robot footprint (plus a small margin), so
-  routes never plan through a cell where a mapped obstacle blocks the chassis.
+* Only definite occupied cells (100) are inflated by the robot footprint (plus
+  a small margin), so routes never plan through a cell where a mapped obstacle
+  blocks the chassis. Probable-free cells (1..99) remain traversable.
 * Unknown cells are traversable but expensive, so the robot can explore into
   unmapped space and approach a toy seen before the area is mapped, while still
   preferring known-free routes whenever they exist.
 * D* Lite incrementally repairs routes when mapped cells change, which suits an
   environment that is discovered and modified while the robot drives.
-* Low-clearance and unknown-cell costs keep routes in open, known space where
-  possible.
-* Frontier candidates sit at the known-free/unknown boundary, so exploration
-  advances one safe step at a time instead of jumping deep into unknown space.
-* Line-of-sight simplification may not cut through known obstacles or cells
-  where the inflated footprint would collide with one.
+* Low clearance, unknown cells, and higher occupancy probabilities all cost
+  more, so routes prefer open, certainly-free space where possible.
+* Frontier candidates sit at the known/traversable-unknown boundary, so
+  exploration advances one safe step at a time instead of jumping deep into
+  unknown space. Probable-free cells count as known and traversable.
+* Line-of-sight simplification may not cut through definite occupied cells or
+  cells where the inflated footprint would collide with one.
 
 The Pico IR failsafe is still the last line of defence while the robot follows
 a path through space the map does not yet describe.
@@ -34,6 +37,7 @@ from typing import NamedTuple
 
 UNKNOWN = -1
 FREE = 0
+DEFINITE_OCCUPIED = 100
 
 _NEIGHBORS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _AROUND = (
@@ -79,6 +83,7 @@ ROBOT_LENGTH_M = _env_float("ROSA_ROBOT_LENGTH_M", 0.18, 0.01)
 CLEARANCE_MARGIN_M = _env_float("ROSA_CLEARANCE_MARGIN_M", 0.03, 0.0)
 CLEARANCE_COST_WEIGHT = _env_float("ROSA_CLEARANCE_WEIGHT", 3.0, 0.0)
 UNKNOWN_COST_WEIGHT = _env_float("ROSA_UNKNOWN_COST_WEIGHT", 5.0, 0.0)
+OCCUPANCY_COST_WEIGHT = _env_float("ROSA_OCCUPANCY_WEIGHT", 3.0, 0.0)
 DEFAULT_FOOTPRINT = RobotFootprint(
     ROBOT_WIDTH_M, ROBOT_LENGTH_M, CLEARANCE_MARGIN_M
 )
@@ -175,10 +180,11 @@ class _PlanningMap:
         for row in range(self.height):
             for col in range(self.width):
                 index = row * self.width + col
-                # Only mapped obstacles are inflated. Unknown cells stay
-                # traversable so exploration can begin from an empty map; the
+                # Only definite occupied cells are inflated. Unknown and
+                # probable-free cells stay traversable so exploration can begin
+                # from an empty map and risky cells can still be crossed; the
                 # IR failsafe handles obstacles the map does not describe yet.
-                if self.values[index] <= FREE:
+                if self.values[index] < DEFINITE_OCCUPIED:
                     continue
                 row0 = max(0, row - radius)
                 row1 = min(self.height, row + radius + 1)
@@ -238,9 +244,13 @@ class _PlanningMap:
         return self.blocked[self.index(row, col)]
 
     def traversable_at(self, row, col):
-        """Free or unknown space where no mapped obstacle blocks the footprint."""
+        """Unknown, certainly free, or probably free space without a blocker.
+
+        Only a definite occupied cell (100) is impassable; occupancy values
+        1..99 are traversable but progressively more expensive.
+        """
         return (self.in_bounds((row, col))
-                and self.value_at(row, col) <= FREE
+                and self.value_at(row, col) < DEFINITE_OCCUPIED
                 and not self.blocked_at(row, col))
 
     def clearance_at(self, row, col):
@@ -279,8 +289,9 @@ def overlay_obstacles(grid, obstacles, radius=1):
     """Return a grid copy with recorded obstacle points marked as occupied.
 
     Vision observations gathered during a scan are merged into the map used for
-    planning even if the mapping node has not published them yet. Footprint
-    inflation then keeps the route away from those cells.
+    planning even if the mapping node has not published them yet. They are
+    written as definite occupied (100), and footprint inflation then keeps the
+    route away from those cells.
     """
     meta = _meta(grid)
     if meta is None or not obstacles:
@@ -302,13 +313,18 @@ def overlay_obstacles(grid, obstacles, radius=1):
                 if not _in_bounds(meta, row, col):
                     continue
                 index = row * meta["width"] + col
-                if data[index] <= FREE:
-                    data[index] = 70
+                if data[index] < DEFINITE_OCCUPIED:
+                    data[index] = DEFINITE_OCCUPIED
     return _GridView(grid.info, data)
 
 
 def _nearest_free(grid, cell, planning=None, max_radius=20):
-    """Find the nearest known-free cell to ``cell`` within a small radius."""
+    """Find the nearest known traversable cell to ``cell`` within a radius.
+
+    Values 0..99 count as known/traversable, so probable-free cells (including
+    the mapper's 90-occupancy floor) can be frontiers, starts, and goals. Values
+    below 0 are unknown and are not returned here; 100 is a definite obstacle.
+    """
     meta = _meta(grid)
     if meta is None or cell is None:
         return None
@@ -321,7 +337,8 @@ def _nearest_free(grid, cell, planning=None, max_radius=20):
                 nr, nc = row + dr, col + dc
                 if not _in_bounds(meta, nr, nc):
                     continue
-                if _value(grid, nr, nc, meta) != FREE:
+                value = _value(grid, nr, nc, meta)
+                if value is None or not FREE <= value < DEFINITE_OCCUPIED:
                     continue
                 if planning is not None and planning.blocked_at(nr, nc):
                     continue
@@ -330,12 +347,12 @@ def _nearest_free(grid, cell, planning=None, max_radius=20):
 
 
 def _nearest_safe_free(grid, cell, planning):
-    """Prefer a free cell where the whole robot footprint fits."""
+    """Prefer a known traversable cell where the whole robot footprint fits."""
     safe = _nearest_free(grid, cell, planning)
     if safe is not None:
         return safe
-    # The robot may already be in a tight spot; allow its current free cell as
-    # the start of an escape route rather than refusing to plan at all.
+    # The robot may already be in a tight spot; allow its current traversable
+    # cell as the start of an escape route rather than refusing to plan at all.
     return _nearest_free(grid, cell)
 
 
@@ -372,7 +389,7 @@ def _line_clear(planning, start, goal):
         row, col = cell
         if not planning.in_bounds(cell):
             return False
-        if planning.value_at(row, col) > FREE:
+        if planning.value_at(row, col) >= DEFINITE_OCCUPIED:
             return False
         if cell != start and planning.blocked_at(row, col):
             return False
@@ -385,9 +402,10 @@ class DStarLitePlanner:
     The planner searches backward from ``goal`` and keeps ``g``/``rhs`` values
     between calls. When the map changes, only the changed cells and their
     neighbours are repaired instead of restarting the whole search. Cells inside
-    the inflated footprint of a mapped obstacle are impassable; unknown cells
-    are traversable at a higher cost, and entering a known cell costs more when
-    it has low clearance.
+    the inflated footprint of a definite occupied cell are impassable; unknown
+    cells and probable-free cells (1..99) are traversable at a higher cost, and
+    entering a known cell costs more when it has low clearance or a higher
+    occupancy probability.
     """
 
     def __init__(self, planning, start, goal):
@@ -414,14 +432,21 @@ class DStarLitePlanner:
 
     def _step_cost(self, planning, cell):
         row, col = cell
-        if planning.blocked_at(row, col) and cell != self.start:
+        value = planning.value_at(row, col)
+        if (value >= DEFINITE_OCCUPIED
+                or (planning.blocked_at(row, col) and cell != self.start)):
             return math.inf
-        if planning.value_at(row, col) == UNKNOWN:
+        if value == UNKNOWN:
             # Unknown space is passable but deliberately expensive, so the
             # robot prefers mapped routes and only expands the map as needed.
             return 1.0 + UNKNOWN_COST_WEIGHT
         clearance = planning.clearance_at(row, col)
-        return 1.0 + CLEARANCE_COST_WEIGHT / (clearance + 1.0)
+        cost = 1.0 + CLEARANCE_COST_WEIGHT / (clearance + 1.0)
+        if value > FREE:
+            # Probable-free cells stay traversable but cost more as occupancy
+            # risk rises, including the mapper's 90-occupancy floor.
+            cost += OCCUPANCY_COST_WEIGHT * value / DEFINITE_OCCUPIED
+        return cost
 
     def _signature(self, planning):
         """Record the cost of every cell so map changes can be detected."""
@@ -516,8 +541,8 @@ class DStarLitePlanner:
         """Return the current start-to-goal cell path, or ``[]`` if none."""
         if (not self.planning.in_bounds(self.start)
                 or not self.planning.in_bounds(self.goal)
-                or self.planning.value_at(*self.start) > FREE
-                or self.planning.value_at(*self.goal) > FREE
+                or self.planning.value_at(*self.start) >= DEFINITE_OCCUPIED
+                or self.planning.value_at(*self.goal) >= DEFINITE_OCCUPIED
                 or self.planning.blocked_at(*self.goal)):
             return []
         self._compute_shortest_path()
@@ -582,10 +607,11 @@ _PLANNER_CACHE = PlannerCache()
 def d_star_lite(grid, start, goal, footprint=DEFAULT_FOOTPRINT):
     """Return a clearance-aware D* Lite path from ``start`` to ``goal``.
 
-    Endpoints must be free or unknown; mapped obstacles and cells inside their
-    inflated footprint are impassable, except that the start cell may be inside
-    the inflated area if the robot is already in a tight spot. Unknown cells are
-    traversable at a higher cost so an unmapped space can be explored. Repeated
+    Endpoints must be traversable (0..99) or unknown; definite occupied cells
+    and cells inside their inflated footprint are impassable, except that the
+    start cell may be inside the inflated area if the robot is already in a
+    tight spot. Unknown and probable-free cells are traversable at a higher
+    cost so an unmapped or risky space can be explored. Repeated
     calls with the same goal reuse the planner so newly mapped obstacles trigger
     incremental repair instead of a fresh full search.
     """
@@ -632,22 +658,26 @@ def _points(grid, path, footprint=DEFAULT_FOOTPRINT):
 
 
 def _clearance_score(distance, planning, row, col):
-    """Rank a candidate by distance, clearance, and how well mapped it is."""
+    """Rank a candidate by distance, clearance, and occupancy confidence."""
     clearance = planning.clearance_at(row, col)
     score = distance + CLEARANCE_COST_WEIGHT / (clearance + 1.0)
-    if planning.value_at(row, col) == UNKNOWN:
+    value = planning.value_at(row, col)
+    if value == UNKNOWN:
         score += UNKNOWN_COST_WEIGHT
+    elif value > FREE:
+        score += OCCUPANCY_COST_WEIGHT * value / DEFINITE_OCCUPIED
     return score
 
 
 def plan_to_frontier(grid, pose, min_distance=0.35, max_candidates=60,
                      footprint=DEFAULT_FOOTPRINT):
-    """Plan a route to the closest reachable safe free/unknown boundary.
+    """Plan a route to the closest reachable safe known/unknown boundary.
 
-    A frontier candidate is a cell at the known-free/unknown boundary where no
-    mapped obstacle blocks the footprint. Free cells are preferred; unknown
-    boundary cells let the robot expand an empty map one short step at a time
-    instead of being stuck until something is already known beyond its pose.
+    A frontier candidate is a cell at the known/traversable-unknown boundary
+    where no definite obstacle blocks the footprint. Known cells with values
+    0..99 (including probable-free space) are preferred over unknown boundary
+    cells; unknown cells let the robot expand an empty map one short step at a
+    time instead of being stuck until something is already known beyond its pose.
     """
     planning = _planning_map(grid, footprint)
     if planning is None or pose is None:
@@ -660,16 +690,16 @@ def plan_to_frontier(grid, pose, min_distance=0.35, max_candidates=60,
     search_radius = boundary_radius + int(math.ceil(
         min_distance / planning.resolution
     ))
-    free_cells = [
+    known_cells = [
         (row, col)
         for row in range(planning.height)
         for col in range(planning.width)
-        if planning.value_at(row, col) == FREE
+        if FREE <= planning.value_at(row, col) < DEFINITE_OCCUPIED
     ]
-    # Unknown frontier cells are enumerated from the known area instead of
-    # scanning a large neighbourhood around every cell in the map.
+    # Unknown frontier cells are enumerated from the known/traversable area
+    # instead of scanning a large neighbourhood around every cell in the map.
     unknown_cells = set()
-    for row, col in free_cells:
+    for row, col in known_cells:
         for dr in range(-search_radius, search_radius + 1):
             nr = row + dr
             if not 0 <= nr < planning.height:
@@ -691,7 +721,7 @@ def plan_to_frontier(grid, pose, min_distance=0.35, max_candidates=60,
         score = _clearance_score(distance, planning, row, col)
         candidates.append((score, distance, -neighbors, row, col, point))
 
-    for row, col in free_cells:
+    for row, col in known_cells:
         add_candidate(
             row, col, planning.unknown_within(row, col, boundary_radius)
         )
@@ -712,13 +742,14 @@ def plan_to_frontier(grid, pose, min_distance=0.35, max_candidates=60,
 
 def plan_near_goal(grid, pose, goal_x, goal_y, stop_distance=0.45,
                    max_candidates=60, footprint=DEFAULT_FOOTPRINT):
-    """Plan a free-cell route to a footprint-safe pose near ``(goal_x, goal_y)``.
+    """Plan a traversable route to a footprint-safe pose near ``(goal_x, goal_y)``.
 
-    The approach point is a free or unknown cell inside ``stop_distance`` of
-    the goal where no mapped obstacle blocks the footprint. Known-free cells
-    are preferred; unknown cells allow approaching a toy before the area around
-    it has been mapped. The toy's own occupied map cell and cells blocked by
-    footprint inflation are never waypoints.
+    The approach point is a known/traversable (0..99) or unknown cell inside
+    ``stop_distance`` of the goal where no definite obstacle blocks the
+    footprint. Lower-occupancy cells are preferred; unknown cells allow
+    approaching a toy before the area around it has been mapped. The toy's own
+    definitely-occupied map cell and cells blocked by footprint inflation are
+    never waypoints.
     """
     planning = _planning_map(grid, footprint)
     if planning is None or pose is None:
@@ -731,7 +762,7 @@ def plan_near_goal(grid, pose, goal_x, goal_y, stop_distance=0.45,
     candidates = []
     for row in range(planning.height):
         for col in range(planning.width):
-            if (planning.value_at(row, col) > FREE
+            if (planning.value_at(row, col) >= DEFINITE_OCCUPIED
                     or planning.blocked_at(row, col)):
                 continue
             point = planning.cell_center(row, col)

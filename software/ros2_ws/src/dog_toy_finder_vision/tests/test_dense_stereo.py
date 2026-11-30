@@ -187,6 +187,29 @@ class DepthSamplingTests(unittest.TestCase):
         self.assertIsNone(result["disparity_px"])
         self.assertEqual(result["valid_count"], 0)
 
+    def test_grid_keeps_every_sample_and_marks_invalid(self):
+        disparity = np.array([[10.0, 20.0],
+                              [np.inf, 0.0]], dtype=np.float32)
+        result = dense_stereo.sample_grid(
+            disparity, [[0, 0], [1, 0], [0, 1], [1, 1]],
+            config=self.config)
+        self.assertEqual(result["sample_source"], "depth_grid")
+        self.assertEqual(result["disparities"], [10.0, 20.0, None, None])
+        self.assertEqual(result["sample_count"], 4)
+        self.assertEqual(result["valid_count"], 2)
+
+    def test_grid_removes_principal_point_offset_per_sample(self):
+        config = {"camera": {"fx": 250.0, "baseline_m": 0.08,
+                             "disparity_offset_px": 10.0},
+                  "max_disp": 192}
+        disparity = np.full((2, 2), 30.0, dtype=np.float32)
+        disparity[0, 0] = 10.0  # corrects to zero: invalid
+        result = dense_stereo.sample_grid(
+            disparity, [[0, 0], [1, 0], [0, 1], [1, 1]], config=config)
+        self.assertEqual(result["disparities"], [None, 20.0, 20.0, 20.0])
+        self.assertEqual(result["disparity_offset_px"], 10.0)
+        self.assertEqual(result["valid_count"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

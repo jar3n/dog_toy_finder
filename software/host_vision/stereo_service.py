@@ -23,7 +23,12 @@ Endpoints::
     POST /metrics/reset -> start a fresh metrics window
     POST /configure     -> {"ok": true, "model": ..., "weights": ..., "name": ...}
     POST /depth         -> {"model": ..., "sample_source": ..., "depth_m": ...}
+    POST /depth_grid    -> {"model": ..., "disparities": [px|null, ...]}
     POST /unload        -> {"ok": true, "unloaded": true|false}
+
+``/depth_grid`` samples one dense disparity map at every requested pixel and
+returns each value separately so the ROS node can build a compact map for the
+occupancy mapper without calling the toy detector.
 
 ``/unload`` releases the loaded depth model and its cache without stopping the
 HTTP process, so the evaluator can tear one pipeline down before loading models
@@ -136,8 +141,8 @@ def _request_config(body):
     return config
 
 
-def depth(body):
-    """Compute a dense disparity map and sample it at the requested pixels."""
+def _prepare_disparity(body):
+    """Load/configure the depth model once and return one dense disparity map."""
     global _BACKEND, _MODEL
     if not isinstance(body, dict):
         raise ValueError("depth body must be a JSON object")
@@ -146,9 +151,6 @@ def depth(body):
     images = body.get("images")
     if not isinstance(images, list) or len(images) != 2:
         raise ValueError("'images' must be a list of two base64 JPEGs")
-    points, window = body.get("points"), body.get("window")
-    if not points and not window:
-        raise ValueError("either 'points' or 'window' must name depth samples")
 
     config = _request_config(body)
     if _MODEL is None:
@@ -157,9 +159,29 @@ def depth(body):
     right = detectors.decode_jpeg(base64.b64decode(images[1]))
     disparity = dense_stereo.disparity_map(
         _BACKEND, _MODEL, left, right, config)
+    return config, disparity, _MODEL_NAME
+
+
+def depth(body):
+    """Compute a dense disparity map and sample it at the requested pixels."""
+    points, window = (body.get("points"), body.get("window")) \
+        if isinstance(body, dict) else (None, None)
+    if not points and not window:
+        raise ValueError("either 'points' or 'window' must name depth samples")
+    config, disparity, name = _prepare_disparity(body)
     sampled = dense_stereo.sample_disparity(
         disparity, points=points, window=window, config=config)
-    return _MODEL_NAME, sampled
+    return name, sampled
+
+
+def depth_grid(body):
+    """Return corrected disparity at every grid point, one value per pixel."""
+    points = body.get("points") if isinstance(body, dict) else None
+    if not points:
+        raise ValueError("'points' must name depth grid samples")
+    config, disparity, name = _prepare_disparity(body)
+    sampled = dense_stereo.sample_grid(disparity, points=points, config=config)
+    return name, sampled
 
 
 def _empty_cuda_cache():
@@ -241,12 +263,15 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/unload":
             self._json(200, unload())
             return
-        if route != "/depth":
+        if route not in ("/depth", "/depth_grid"):
             self._json(404, {"error": "not found"})
             return
         try:
             start = time.time()
-            name, sampled = depth(body)
+            if route == "/depth_grid":
+                name, sampled = depth_grid(body)
+            else:
+                name, sampled = depth(body)
             sampled["model"] = name
             sampled["seconds"] = round(time.time() - start, 3)
             self._json(200, sampled)
@@ -316,9 +341,9 @@ def main(argv=None):
         print("Initial depth model: %s / %s" % (args.model, args.name),
               flush=True)
     else:
-        print("No depth model selected; POST /configure before /depth.",
-              flush=True)
-    print("Load happens on the first /depth request; GET /health for status.",
+        print("No depth model selected; POST /configure before /depth or "
+              "/depth_grid.", flush=True)
+    print("Load happens on the first depth request; GET /health for status.",
           flush=True)
     try:
         server.serve_forever()

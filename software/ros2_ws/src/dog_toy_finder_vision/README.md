@@ -67,6 +67,18 @@ is emitted or accepted.
 | `/vision/ask` | `std_msgs/String` (JSON) | user / planner |
 | `/vision/result` | `std_msgs/String` (JSON) | `vision_node` |
 
+`vision_node` also refreshes the map in the background so it keeps receiving
+fresh depth even when nobody is driving the robot. These polls are **depth-only**:
+they ask the host dense-stereo service (`/depth_grid`) for a coarse disparity
+grid and publish a `depth_map` on `/vision/result`. They never call the toy
+detector, save images, or publish motor commands. Toy detection runs only for
+an explicit `/vision/ask` from a tool or a manual command using this ROS
+package. `poll_period` is the minimum time between completed refreshes; a new
+poll is skipped while a request is still in flight, so requests cannot pile up.
+`poll_target` is kept for compatibility but is ignored. Set
+`poll_enable:=false` (or `VISION_POLL_ENABLE=false`) to disable background
+refresh entirely.
+
 ## Physical measurement config
 
 The node reads the same YAML file:
@@ -124,9 +136,10 @@ same field is used by live control, mapping, and offline scoring.
 
 ### Depth map carried on `/vision/result`
 
-For each ask, the node selects the `DisparityImage` whose stamp matches the
-processed left/right pair and adds a compact `depth_map` field to the result
-envelope:
+Each result carries a compact `depth_map` envelope. On an explicit ask it comes
+from the `DisparityImage` whose stamp matches the processed left/right pair. On
+a background poll it comes from the host dense-stereo service's `/depth_grid`
+reply for the same rectified pair; no detector is involved.
 
 ```json
 {

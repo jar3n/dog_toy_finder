@@ -307,19 +307,21 @@ conservative 0.8 m ahead at capture time and merges it into the planning map. If
 it finds a toy, `scan` only reports the position; the model calls
 `drive_to_toy()` to follow an obstacle-free route toward it using the motion
 primitives. Arrival is confirmed when the mapper publishes a fresh IR,
-stereo-depth, or multi-sensor occupied cell (`/map` value 100, 75, or 85) beside
-both the robot and the recorded toy; vision-only cells (60, 70) do not count.
-The Pico IR forward veto still protects the motors but is not the arrival
-signal. If no match is visible, the model calls
+stereo-depth, or multi-sensor obstacle source on `/map_sources` (100, 75, or 85)
+beside both the robot and the recorded toy; toy, vision-only, and vision-free
+sources (60, 70, 65) do not count. `/map` itself now carries occupancy
+probability, not source labels. The Pico IR forward veto still protects the
+motors but is not the arrival signal. If no match is visible, the model calls
 `find_nearest_frontier()` to report a safe frontier near known-free and unknown
 cells on the mapping node's `/map`, drives there with primitives, then calls
 `scan(target)` again.
-Routes inflate mapped obstacles by the robot footprint (0.16 m wide, 0.18 m long
-by default, plus 0.03 m margin); unknown cells stay traversable but expensive,
-so the robot can start from an empty map and approach a toy seen before the area
-is mapped. Incremental D* Lite prefers known, open space and repairs the route
-as new cells are mapped, and the Pico IR reflex remains the final collision
-layer for obstacles the map does not yet describe.
+Routes inflate definite obstacles (occupancy 100) by the robot footprint (0.16 m
+wide, 0.18 m long by default, plus 0.03 m margin). Unknown cells and cells with
+probabilistic free evidence (occupancy 1..99) stay traversable but expensive:
+cost rises with occupancy probability, so D* Lite prefers high-confidence free
+space while still allowing exploration into less certain areas. The Pico IR
+reflex remains the final collision layer for obstacles the map does not yet
+describe.
 Vision processing, frontier finding, clearance-aware primitive commands, and
 hidden toy/obstacle state are handled behind those tools; there are no separate sensor, map,
 navigation, or failsafe tools. The vision node must be running first (see
@@ -342,7 +344,8 @@ python3 -m rosa_agent --output-csv "/workspace/data/planning/plan1/planning_tria
 
 In the interactive session, ask for a find task ("Go find the green ball toy");
 the agent calls `scan("green ball")` and then `drive_to_toy()`, which reports
-whether `/map` confirmed arrival from a fresh IR/depth cell. If the scan finds nothing, the agent
+whether `/map_sources` confirmed arrival from a fresh IR/depth/agreement source.
+If the scan finds nothing, the agent
 calls `find_nearest_frontier()`, drives there with motion primitives, and calls
 `scan("green ball")` again. Each move has its own approval; the whole toy
 approach is approved once. Ctrl-C stops it. The prompt tells the model to stop
@@ -625,8 +628,9 @@ replay order identical across pipelines.
 
 ## 8. Viewing the map
 
-The occupancy mapper publishes `/map` (`nav_msgs/OccupancyGrid`),
-`/tracked_path` (`nav_msgs/Path`), and `/detected_toys`
+The occupancy mapper publishes `/map` (`nav_msgs/OccupancyGrid`) with occupancy
+probabilities, `/map_sources` (`std_msgs/Int8MultiArray`) with aligned sensor
+provenance, `/tracked_path` (`nav_msgs/Path`), and `/detected_toys`
 (`geometry_msgs/PoseArray`) and atomically saves the source grid to
 `data/maps/occupancy_map.npz` every 10 seconds and on shutdown. A matching saved
 map is restored on startup. **When moving the robot to a new environment,
@@ -643,30 +647,78 @@ ros2 run dog_toy_finder_mapping map_webserver
 # next line of the log prints the URL, e.g. http://192.168.1.50:8765
 ```
 
-Open that URL on any computer or phone on the same network. The 3D view
-updates automatically. Click **Save PNG** to download the current view to the
-computer running the browser; **Reset view** restores the camera angle.
+Open that URL on any computer or phone on the same network. The dependency-free
+Canvas2D view updates automatically. Click **Save PNG** to download the current
+view to the computer running the browser; **Reset view** restores the zoom and
+centre.
 
-The map distinguishes where each obstacle came from:
+`/map` values are occupancy probabilities: `-1` unknown, `0` certain free,
+`1..99` probable free (higher means riskier), and `100` definite occupied.
+Certain free means the robot drove there, the square is within 5 cm ahead, or a
+real IR reading reported no obstacle. Vision/depth free evidence decays
+exponentially with distance to a 10% free floor, so it never claims certainty.
+Colours on the
+viewer distinguish where a cell came from using the aligned `/map_sources`:
 
-| Colour | Occupancy value | Source |
+| Colour | `/map_sources` value | Source |
 |---|---|---|
 | red | `100` | IR only |
 | blue | `70` | vision only |
 | purple | `75` | depth map only |
 | orange | `85` | two or more sensors agree |
 | green cells | `60` | occupied by a detected toy |
+| light blue | `65` | vision-derived probable free space |
+| white floor | `0` | certain free space |
 | bright green sphere | `/detected_toys` pose | vision toy detection (vision pipeline answers fused by median) |
-| white floor | `0` | driven-through free space |
 
 Vision obstacles expire after `vision_timeout` (default 5 s), so blue/orange
 blocks reflect recent detector results rather than old ones. The purple depth
 layer comes from the disparity map of the same rectified pair the vision answer
-used; each new map replaces the depth cells in its field of view instead of
-accumulating them, so overlapping scans do not stack stale depth noise. Disable
-it with `use_depth_map:=false`. Toy cells are a
-separate occupied value (`60`) so they stay visually distinct from obstacles
-and are never mistaken for an IR or vision detection. Toy spheres use the
+used; each new map replaces the depth-derived cells it measures instead of
+accumulating them, so overlapping scans do not stack stale depth noise.
+Valid depth hits are definite occupied cells; space before a hit is only
+probabilistically free and never overrides a certain-free square. Free evidence
+decays exponentially with distance (`vision_free_decay_m`, default 0 = one third
+of `depth_map_max_range`), and that same distance-derived value weights the new
+sample when it is averaged with older evidence: a nearby update is trusted more
+than a faraway one. Only squares covered by a valid ray update: a pixel with no
+usable depth provides no data and leaves every square unchanged, and a square
+with earlier sensor evidence is never returned to unknown. If a later scan
+measures a cell whose free estimate is still recent, the two estimates are
+averaged with known same/nearer neighbour evidence; a stale estimate is replaced
+by the new measurement (`vision_free_recent_window_s`, default 10 s, and
+`vision_free_neighbor_weight`, default 1.0). Neighbour obstacles pull a square's
+free probability down, while evidence from cells farther from the robot is
+ignored so the square just before a hit is not penalised. Only the nearest valid
+sample per ground ray is trusted, and nothing beyond a definite hit in the same
+frame or an IR obstacle is written as free or occupied because the cameras
+cannot see through walls. A ray at or beyond `depth_map_max_range` is not a hit:
+it can add weak free evidence before the boundary but never marks the boundary
+square as an obstacle. Depth-only obstacles use hysteresis
+(`depth_hit_confirmations`, default 1, and
+`depth_clear_confirmations`, default 3): a clear ray must be seen three times in
+a row before a depth square is released, so vision-only squares do not flicker
+between occupied and free on one noisy scan. A nearer hit that contradicts an
+older, farther depth hit recorded from the same pose (within 0.05 m and 10 deg)
+needs one extra confirmation, so a stationary robot cannot replace a known wall
+with a single closer ghost; moving the robot makes the new ray fresh evidence.
+IR is the highest-trust source: IR-backed
+cells are authoritative, and vision, depth, and toy evidence never overwrite or
+weaken their source label or occupancy. A square the robot actually drove through
+is certain free and heavily distrusts vision-derived obstacle labels: vision,
+depth, and toy hits cannot relabel it, while a real IR hit still wins. Each IR
+hit stores the robot pose and
+heading that saw it. A clear IR reading revises an old square only when the robot
+returns within `ir_revisit_position_tolerance_m` (default 0.30 m) of that pose
+and is still facing roughly the recorded heading (`ir_clear_yaw_tolerance_deg`,
+default 30 deg); among those cells, only ones within `ir_clear_radius_m`
+(default 0.15 m, below `obstacle_range`) of the current robot position clear, so
+the nearest squares go first after an obstacle is moved. Turning away, staying far away, or seeing
+vision/depth clear space leaves the old IR square intact; driving through it
+still marks it free. Disable the depth layer with
+`use_depth_map:=false`. Toy cells are a separate occupied source
+(`60`) so they stay visually distinct from obstacles and are never mistaken for
+an IR or vision detection. Toy spheres use the
 fused detectors' median `distance_m` as the distance ahead and the median
 `lateral_bearing_deg` for the lateral angle (degrees from the optical axis,
 positive = robot-left / ROS `+y`). No coarse side label is emitted or accepted.
