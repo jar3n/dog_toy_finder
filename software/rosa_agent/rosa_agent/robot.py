@@ -4,22 +4,30 @@ ROSA tools are plain Python functions, so this module owns the rclpy node and
 spins it on a background thread. Keeping it separate from ``tools.py`` means
 the tool descriptions stay readable and the ROS lifecycle lives in one place.
 It caches the occupancy probabilities on ``/map`` with a freshness timeout so
-frontier reporting never reads a stale snapshot.
+frontier reporting never reads a stale snapshot, and publishes the selected
+frontier coordinate on ``/frontier_target`` for the live map viewer.
 """
 
 import threading
 import time
 
 import rclpy
+from geometry_msgs.msg import Pose, PoseArray
 from nav_msgs.msg import OccupancyGrid
 from rclpy.executors import SingleThreadedExecutor
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import (
+    DurabilityPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+    qos_profile_sensor_data,
+)
 from rclpy.signals import SignalHandlerOptions
 
 from dog_toy_finder_motion.mover import Mover
 
 MAP_TOPIC = "/map"
 MAP_TIMEOUT = 5.0
+FRONTIER_TOPIC = "/frontier_target"
 
 
 class RobotSession:
@@ -40,6 +48,15 @@ class RobotSession:
         self._grid_version = 0
         self.grid_sub = self.mover.create_subscription(
             OccupancyGrid, MAP_TOPIC, self._on_grid, qos_profile_sensor_data
+        )
+        self.frontier_pub = self.mover.create_publisher(
+            PoseArray,
+            FRONTIER_TOPIC,
+            QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            ),
         )
 
     def _on_grid(self, msg: OccupancyGrid) -> None:
@@ -63,6 +80,24 @@ class RobotSession:
         with self._grid_lock:
             return self._grid_version
 
+    def publish_frontier(self, x=None, y=None) -> None:
+        """Publish one frontier coordinate, or clear it when x/y are missing.
+
+        The map viewer subscribes to ``/frontier_target`` and draws the point
+        as an orange crosshair. A transient-local publisher lets a viewer that
+        starts after ROSA still receive the last target.
+        """
+        msg = PoseArray()
+        msg.header.frame_id = "odom"
+        msg.header.stamp = self.mover.get_clock().now().to_msg()
+        if x is not None and y is not None:
+            pose = Pose()
+            pose.position.x = float(x)
+            pose.position.y = float(y)
+            pose.orientation.w = 1.0
+            msg.poses.append(pose)
+        self.frontier_pub.publish(msg)
+
     def ready(self, timeout: float = 8.0) -> bool:
         """Return true once fused odometry has arrived."""
         if not self.waited:
@@ -83,6 +118,7 @@ class RobotSession:
         The caller shuts down the shared rclpy context after every session has
         closed, so another spinning node does not see an external shutdown.
         """
+        self.publish_frontier(None, None)
         self.mover.stop()
         self.executor.shutdown()
         self.thread.join(timeout=2.0)

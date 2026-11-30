@@ -170,13 +170,14 @@ default is `false`, so ordinary restarts keep the map. With the full-system
 helper, set `RESET_MAP=true` (or edit `scripts/full_system_eval.conf`) before
 running `./scripts/launch_all.sh`.
 
-ROSA's `find_nearest_frontier()` tool reads `/map`: free cells (certain and
-probable) next to unknown cells are frontiers for exploration. It records one
-target from the current snapshot and keeps reporting that same world point
-through later map changes until the robot reaches it. ROSA approaches a scanned
-toy only with the four motion primitives, guided by the relative distance and
-bearing that `check_for_toy` reports; it no longer uses `/map_sources` for
-arrival. The
+ROSA's `find_farthest_frontier()` tool reads `/map`: free cells (certain and
+probable) next to unknown cells are frontiers for exploration. It records the
+farthest boundary target from the current snapshot and keeps reporting that same
+world point through later map changes until the robot reaches it. The chosen
+coordinate is published on `/frontier_target`; the viewer draws it as an orange
+crosshair. ROSA approaches a scanned toy only with the four motion primitives,
+guided by the relative distance and bearing that `check_for_toy` reports; it no
+longer uses `/map_sources` for arrival. The
 map is an exploration aid, not the sole collision sensor; the Pico IR reflex
 still vetoes forward commands in an emergency while turns and reverse pass
 through.
@@ -262,13 +263,15 @@ ros2 run dog_toy_finder_mapping map_webserver
 ```
 
 The page updates automatically as `/map`, `/map_sources`, `/tracked_path`,
-`/detected_toys`, and `/odometry/filtered` change and prints the URL to use in
-the node log. It draws a blue ramp for occupancy `1..99`, white for certain
-free, dark grey for unknown, and colours definite occupied cells from their
-`/map_sources` label. Before the first messages it shows an unknown grid and
-zero source labels at the configured map geometry. The server exposes
-`/map.json`, `/sources.json`, `/path.json`, `/toys.json`, and `/robot.json` for
-the page. Drag to pan and scroll to zoom.
+`/detected_toys`, `/frontier_target`, and `/odometry/filtered` change and prints
+the URL to use in the node log. It draws a blue ramp for occupancy `1..99`,
+white for certain free, dark grey for unknown, and colours definite occupied
+cells from their `/map_sources` label. It also draws ROSA's farthest frontier
+coordinate, published on `/frontier_target`, as an orange crosshair. Before the
+first messages it shows an unknown grid and zero source labels at the configured
+map geometry. The server exposes `/map.json`, `/sources.json`, `/path.json`,
+`/toys.json`, `/frontier.json`, and `/robot.json` for the page. Drag to pan and
+scroll to zoom.
 Use **Save PNG** in the page to download the current view to the computer
 running the browser (no file is written on the robot computer). **Reset view**
 returns to the default zoom and centre.

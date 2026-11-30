@@ -63,6 +63,7 @@
   let sources = DEFAULT_SOURCES;
   let path = { points: [] };
   let toys = [];
+  let frontier = null;
   let robot = { stamp: 0.0, waiting: true, x: 0.0, y: 0.0, yaw: 0.0 };
   let zoom = 1.0;
   let panX = 0;
@@ -128,6 +129,27 @@
     ctx.fill();
   }
 
+  function drawFrontier(t) {
+    if (!frontier) return;
+    const [sx, sy] = worldToScreen(frontier.x, frontier.y, t);
+    const radius = Math.max(8, Math.min(18, t.scale * 0.10));
+    ctx.strokeStyle = '#ff9f1c';
+    ctx.fillStyle = 'rgba(255, 159, 28, 0.22)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(sx, sy, radius, 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.stroke();
+
+    // Crosshair so the target stays visible on top of bright map cells.
+    ctx.beginPath();
+    ctx.moveTo(sx - radius - 5, sy);
+    ctx.lineTo(sx + radius + 5, sy);
+    ctx.moveTo(sx, sy - radius - 5);
+    ctx.lineTo(sx, sy + radius + 5);
+    ctx.stroke();
+  }
+
   function updateInfo(counts) {
     const waiting = map.waiting ? '  ·  waiting for /map' : '';
     const robotText = robot
@@ -143,6 +165,10 @@
       + `  \u00b7  agreement ${counts.both}`
       + `  \u00b7  toy cells ${counts.toy}`
       + `  \u00b7  toys ${toys.length}`
+      + (frontier
+        ? `  \u00b7  frontier (${frontier.x.toFixed(2)}, `
+          + `${frontier.y.toFixed(2)})`
+        : '')
       + robotText + waiting;
   }
 
@@ -232,6 +258,7 @@
       ctx.fill();
     });
 
+    drawFrontier(t);
     drawRobot(t);
     updateInfo(counts);
   }
@@ -257,13 +284,15 @@
     polling = true;
     lastPoll = performance.now();
     try {
-      const [nextMap, nextSources, nextPath, nextToys, nextRobot] = await Promise.all([
-        fetchJSON('/map.json'),
-        fetchJSON('/sources.json'),
-        fetchJSON('/path.json'),
-        fetchJSON('/toys.json'),
-        fetchJSON('/robot.json'),
-      ]);
+      const [nextMap, nextSources, nextPath, nextToys, nextFrontier, nextRobot]
+        = await Promise.all([
+          fetchJSON('/map.json'),
+          fetchJSON('/sources.json'),
+          fetchJSON('/path.json'),
+          fetchJSON('/toys.json'),
+          fetchJSON('/frontier.json'),
+          fetchJSON('/robot.json'),
+        ]);
       if (!nextMap) {
         info.textContent = 'Map server unreachable; retrying\u2026';
         return;
@@ -272,6 +301,7 @@
       sources = (nextSources && nextSources.data) ? nextSources : DEFAULT_SOURCES;
       path = nextPath || { points: [] };
       toys = (nextToys && nextToys.toys) || [];
+      frontier = (nextFrontier && nextFrontier.frontier) || null;
       robot = nextRobot || robot;
 
       const last = path.points.length ? path.points[path.points.length - 1] : null;
@@ -282,6 +312,7 @@
         path.points.length,
         last ? `${last.x.toFixed(3)},${last.y.toFixed(3)}` : '',
         toys.length,
+        frontier ? `${frontier.x.toFixed(3)},${frontier.y.toFixed(3)}` : '',
         robot.x.toFixed(3), robot.y.toFixed(3),
         Number(robot.yaw || 0).toFixed(3),
       ].join('|');

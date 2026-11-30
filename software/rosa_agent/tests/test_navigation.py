@@ -56,12 +56,12 @@ class NavigationTests(unittest.TestCase):
         self.assertAlmostEqual(center[0], 0.25)
         self.assertAlmostEqual(center[1], 0.35)
 
-    def test_frontier_target_is_known_free_and_clear_of_obstacles(self):
+    def test_frontier_target_is_footprint_safe(self):
         grid = _Grid(20, 20, 0.1, -1.0, -1.0)
         for row in range(6, 17):
             for col in range(6, 17):
                 grid.set(row, col, navigation.FREE)
-        target = navigation.nearest_frontier(
+        target = navigation.farthest_frontier(
             grid, (0.0, 0.0, 0.0), min_distance=0.2
         )
         self.assertIsNotNone(target)
@@ -70,17 +70,35 @@ class NavigationTests(unittest.TestCase):
         )
         row, col = navigation.world_to_cell(grid, *target["goal"])
         self.assertEqual((row, col), (target["row"], target["col"]))
-        self.assertEqual(grid.data[row * grid.info.width + col],
-                         navigation.FREE)
         planning = navigation.planning_map(
             grid, navigation.DEFAULT_FOOTPRINT
         )
         self.assertFalse(planning.blocked_at(row, col))
+        self.assertLess(planning.value_at(row, col),
+                        navigation.DEFINITE_OCCUPIED)
+        self.assertTrue(planning.traversable_at(row, col))
+
+    def test_frontier_target_is_the_farthest_candidate(self):
+        grid = _Grid(60, 20, 0.1, -3.0, -1.0)
+        for row in range(6, 17):
+            for col in range(2, 59):
+                grid.set(row, col, navigation.FREE)
+        target = navigation.farthest_frontier(
+            grid, (-2.5, 0.1, 0.0), min_distance=0.2
+        )
+        self.assertIsNotNone(target)
+        # The left end is near the robot; the farthest boundary is on the
+        # right side of the known region.
+        self.assertGreater(target["goal"][0], 2.0)
+        self.assertGreater(
+            math.hypot(target["goal"][0] + 2.5, target["goal"][1] - 0.1),
+            4.0,
+        )
 
     def test_frontier_target_works_from_a_fresh_map(self):
         grid = _Grid(200, 200, 0.05, -5.0, -5.0)
         grid.set(100, 100, navigation.FREE)  # only the robot's cell is known
-        target = navigation.nearest_frontier(
+        target = navigation.farthest_frontier(
             grid, (0.025, 0.025, 0.0), min_distance=0.35
         )
         self.assertIsNotNone(target)
@@ -117,8 +135,8 @@ class NavigationTests(unittest.TestCase):
         self.assertLess(planning.clearance_at(*near),
                         planning.clearance_at(*far))
         self.assertLess(
-            navigation._clearance_score(1.0, planning, *far),
-            navigation._clearance_score(1.0, planning, *near),
+            navigation._penalty(planning, *far),
+            navigation._penalty(planning, *near),
         )
 
     def test_larger_footprint_needs_more_clearance(self):
@@ -136,12 +154,12 @@ class NavigationTests(unittest.TestCase):
         self.assertTrue(large.blocked_at(10, 12))
         self.assertGreater(large.inflation_cells, small.inflation_cells)
 
-    def test_frontier_goal_keeps_the_footprint_out_of_unknown(self):
+    def test_frontier_goal_keeps_the_footprint_clear_of_obstacles(self):
         grid = _Grid(20, 20, 0.1, -1.0, -1.0)
         for row in range(6, 17):
             for col in range(6, 17):
                 grid.set(row, col, navigation.FREE)
-        target = navigation.nearest_frontier(
+        target = navigation.farthest_frontier(
             grid, (0.0, 0.0, 0.0), min_distance=0.2
         )
         self.assertIsNotNone(target)
@@ -149,10 +167,11 @@ class NavigationTests(unittest.TestCase):
             grid, navigation.DEFAULT_FOOTPRINT
         )
         self.assertFalse(planning.blocked_at(target["row"], target["col"]))
-        self.assertEqual(
+        self.assertLess(
             grid.data[target["row"] * grid.info.width + target["col"]],
-            navigation.FREE,
+            navigation.DEFINITE_OCCUPIED,
         )
+        self.assertTrue(planning.traversable_at(target["row"], target["col"]))
 
     def test_unknown_cells_are_not_inflated_but_obstacles_are(self):
         grid = _Grid(20, 20, 0.1)
@@ -185,7 +204,7 @@ class NavigationTests(unittest.TestCase):
         self.assertFalse(planning.traversable_at(9, 9))
 
         scores = [
-            navigation._clearance_score(1.0, planning, 0, col)
+            navigation._penalty(planning, 0, col)
             for col in (0, 1, 2, 3)
         ]
         self.assertLess(scores[0], scores[1])
@@ -193,12 +212,14 @@ class NavigationTests(unittest.TestCase):
         self.assertLess(scores[2], scores[3])
 
     def test_frontiers_can_use_probable_free_cells(self):
-        grid = _Grid(20, 20, 0.1, -1.0, -1.0)
-        for row in range(6, 17):
-            for col in range(6, 17):
+        grid = _Grid(10, 10, 0.1)
+        for row in range(10):
+            for col in range(10):
                 grid.set(row, col, 90)  # probabilistic free, e.g. 90 floor
-        target = navigation.nearest_frontier(
-            grid, (0.0, 0.0, 0.0), min_distance=0.2
+        for row in range(10):
+            grid.set(row, 7, navigation.UNKNOWN)
+        target = navigation.farthest_frontier(
+            grid, (0.05, 0.05, 0.0), min_distance=0.2
         )
         self.assertIsNotNone(target)
         self.assertEqual(
@@ -211,7 +232,7 @@ class NavigationTests(unittest.TestCase):
         for row in range(20):
             for col in range(20):
                 grid.set(row, col, navigation.FREE)
-        self.assertIsNone(navigation.nearest_frontier(
+        self.assertIsNone(navigation.farthest_frontier(
             grid, (0.0, 0.0, 0.0), min_distance=0.2
         ))
 

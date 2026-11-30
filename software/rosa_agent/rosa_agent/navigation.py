@@ -3,14 +3,14 @@
 The mapping node publishes an ``nav_msgs/OccupancyGrid`` on ``/map`` using full
 occupancy probabilities: -1 is unknown, 0 is certainly free, 1..99 are probably
 free with higher values meaning more occupancy risk, and 100 is definitely
-occupied. This module turns that grid into a single footprint-safe frontier
-target. It has no ROS imports so the logic can be unit-tested without a running
-graph.
+occupied. This module turns that grid into a single footprint-safe farthest
+frontier target. It has no ROS imports so the logic can be unit-tested without a
+running graph.
 
 ROSA does not plan paths in this module. The agent drives with its four motion
-primitives, so the frontier helper only chooses one reachable-looking boundary
-point and reports it. The caller is responsible for keeping that target stable
-while the robot moves toward it.
+primitives, so the frontier helper only chooses the farthest boundary point and
+reports it. The caller is responsible for keeping that target stable while the
+robot moves toward it.
 
 * Only definite occupied cells (100) are inflated by the robot footprint (plus
   a small margin), so a chosen frontier is never inside a mapped obstacle.
@@ -18,8 +18,9 @@ while the robot moves toward it.
 * Frontier candidates sit at the known/traversable-unknown boundary, so
   exploration advances one safe step at a time instead of jumping deep into
   unknown space. Probable-free cells count as known and traversable.
-* Low clearance, unknown cells, and higher occupancy probabilities all score
-  worse, so the nearest open frontier is preferred.
+* The candidate farthest from the robot wins. Low clearance, unknown cells, and
+  higher occupancy probabilities only break ties between equally distant
+  candidates.
 
 The Pico IR failsafe is still the last line of defence while the robot drives
 through space the map does not yet describe.
@@ -282,10 +283,10 @@ def _distance_to(planning, predicate, radius):
     return distance
 
 
-def _clearance_score(distance, planning, row, col):
-    """Rank a candidate by distance, clearance, and occupancy confidence."""
+def _penalty(planning, row, col):
+    """Penalize low clearance, unknown cells, and risky occupancy values."""
     clearance = planning.clearance_at(row, col)
-    score = distance + CLEARANCE_COST_WEIGHT / (clearance + 1.0)
+    score = CLEARANCE_COST_WEIGHT / (clearance + 1.0)
     value = planning.value_at(row, col)
     if value == UNKNOWN:
         score += UNKNOWN_COST_WEIGHT
@@ -294,15 +295,16 @@ def _clearance_score(distance, planning, row, col):
     return score
 
 
-def nearest_frontier(grid, pose, min_distance=0.35, max_candidates=60,
-                     footprint=DEFAULT_FOOTPRINT):
-    """Return one footprint-safe known/traversable-unknown boundary target.
+def farthest_frontier(grid, pose, min_distance=0.35,
+                      footprint=DEFAULT_FOOTPRINT):
+    """Return the farthest footprint-safe known/traversable-unknown target.
 
     The returned dict contains the world-frame ``goal`` point, its ``row`` and
-    ``col``, and the cell's ``clearance_cells``. Candidates are ranked by
-    distance, clearance, and occupancy probability. No path is computed and no
-    motion is issued; the caller drives to the point with primitives and keeps
-    the chosen point fixed while the map changes.
+    ``col``, and the cell's ``clearance_cells``. Candidates are the same
+    footprint-safe boundary cells used for exploration; the one farthest from
+    the robot wins, and clearance and occupancy only break exact distance ties.
+    No path is computed and no motion is issued; the caller drives to the point
+    with primitives and keeps the chosen point fixed while the map changes.
     """
     planning = planning_map(grid, footprint)
     if planning is None or pose is None:
@@ -333,8 +335,8 @@ def nearest_frontier(grid, pose, min_distance=0.35, max_candidates=60,
         distance = math.hypot(point[0] - pose[0], point[1] - pose[1])
         if distance < min_distance:
             return
-        score = _clearance_score(distance, planning, row, col)
-        candidates.append((score, distance, row, col, point))
+        penalty = _penalty(planning, row, col)
+        candidates.append((penalty, distance, row, col, point))
 
     for index in range(planning.count):
         value = planning.values[index]
@@ -349,13 +351,16 @@ def nearest_frontier(grid, pose, min_distance=0.35, max_candidates=60,
                 and 0 <= distance_to_known <= search_radius):
             row, col = divmod(index, planning.width)
             add_candidate(row, col)
-    candidates.sort()
+    if not candidates:
+        return None
 
-    for _score, _distance, row, col, point in candidates[:max_candidates]:
-        return {
-            "goal": point,
-            "row": row,
-            "col": col,
-            "clearance_cells": planning.clearance_at(row, col),
-        }
-    return None
+    # Farthest first; ties go to the safer, more open cell.
+    _penalty_value, _distance, row, col, point = min(
+        candidates, key=lambda item: (-item[1], item[0], item[2], item[3])
+    )
+    return {
+        "goal": point,
+        "row": row,
+        "col": col,
+        "clearance_cells": planning.clearance_at(row, col),
+    }

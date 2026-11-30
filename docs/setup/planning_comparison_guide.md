@@ -3,16 +3,18 @@
 This guide covers live comparison of planning models through ROSA. The same
 prompt is sent to every model, and one row per model is appended to the shared
 planning CSV. ROSA exposes only `forward`, `reverse`, `turn_left`, `turn_right`,
-`check_for_toy`, and `find_nearest_frontier`; ground-truth actions should use
+`check_for_toy`, and `find_farthest_frontier`; ground-truth actions should use
 those names. `check_for_toy` is information only: it asks vision once from the
 current heading and reports the toy's distance and bearing relative to the robot
 without moving. The model should approach with `turn_left`/`turn_right` and
 `forward`, then check again to refresh the relative position. There is no
 separate approach tool and no path planner in ROSA. If no toy is visible, the
 model should turn in place and check again; if it still sees nothing, it should
-call `find_nearest_frontier()`, drive to the fixed target it reports, and then
-check again. The frontier target is recorded from one `/map` snapshot and stays
-fixed through later map changes until the robot reaches it.
+call `find_farthest_frontier()` to record the farthest fixed `/map` boundary
+target, drive to it, and then check again. The frontier target is recorded from
+one `/map` snapshot and stays fixed through later map changes until the robot
+reaches it; the chosen coordinate is published on `/frontier_target` for the
+live map viewer.
 Vision-pipeline comparison is separate; see the
 [vision comparison guide](vision_comparison_guide.md).
 

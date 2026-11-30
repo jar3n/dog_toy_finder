@@ -296,7 +296,7 @@ cd /workspace
 ### 5.1 LLM (ROSA) agent
 
 ROSA has exactly six tools: `forward`, `reverse`, `turn_left`, `turn_right`,
-`check_for_toy`, and `find_nearest_frontier`. The four primitive tools are the
+`check_for_toy`, and `find_farthest_frontier`. The four primitive tools are the
 only way the robot drives. For a find task the model extracts the named toy from
 the prompt and calls `check_for_toy(target)`, which asks vision once from the
 current heading without turning or driving. The result reports whether the toy
@@ -306,21 +306,22 @@ bearing, drives with `forward`, and calls `check_for_toy(target)` again to
 refresh the relative position. If nothing is visible, it turns in place with the
 primitives and checks again. There is no separate approach or path-planning
 tool. If the toy still does not appear, the model calls
-`find_nearest_frontier()` to record one specific safe frontier near
+`find_farthest_frontier()` to record the farthest safe frontier near
 known-free and unknown cells on the mapping node's `/map`, drives there with
 primitives, then calls `check_for_toy(target)` again.
-The first frontier call takes a snapshot of `/map` and stores one boundary
-point. Later calls return that same world point even when the live map or its
-nearest frontier changes, so the robot always has a target to reach; a new
-snapshot is selected only after the robot arrives or the point becomes
-definitely occupied. The Pico IR reflex remains the final collision layer for
-obstacles the map does not yet describe.
+The first frontier call takes a snapshot of `/map` and stores the farthest
+boundary point. Later calls return that same world point even when the live map
+or its farthest frontier changes, so the robot always has a target to reach; a
+new snapshot is selected only after the robot arrives or the point becomes
+definitely occupied. The coordinate is published on `/frontier_target` and
+drawn as an orange crosshair in the browser map. The Pico IR reflex remains the
+final collision layer for obstacles the map does not yet describe.
 Vision processing, frontier snapshot selection, relative toy reporting, and
 hidden toy/frontier state are handled behind those tools; there are no separate
 sensor, map, navigation, or failsafe tools. The vision node must be running
 first (see section 4), otherwise each toy check times out. Frontier
 finding requires the mapping node from section 8; without `/map`,
-`find_nearest_frontier()` reports that it cannot find a frontier.
+`find_farthest_frontier()` reports that it cannot find a frontier.
 
 ```bash
 cd /workspace/software/rosa_agent
@@ -339,11 +340,11 @@ In the interactive session, ask for a find task ("Go find the green ball toy");
 the agent calls `check_for_toy("green ball")`, receives the toy's distance and
 bearing relative to the robot, and approaches it with `turn_left`/`turn_right`
 and `forward`, checking again to refresh the relative position. If the check
-finds nothing, the agent calls `find_nearest_frontier()`, drives to the fixed
+finds nothing, the agent calls `find_farthest_frontier()`, drives to the fixed
 target it reports, and calls `check_for_toy("green ball")` again. The saved
 frontier point does not move when the live frontier changes. Each move has its
 own approval. Ctrl-C stops it. The prompt tells the model to stop when
-`find_nearest_frontier()` reports no frontier or no `/map`.
+`find_farthest_frontier()` reports no frontier or no `/map`.
 
 For repeatable runs use the autonomous node (5.2). The toy-search harness
 (5.3) runs the same search loop through the experiments launch file, and the
@@ -631,12 +632,13 @@ map is restored on startup. **When moving the robot to a new environment,
 launch with `reset_map:=true`** (or set `RESET_MAP=true` in
 `scripts/full_system_eval.conf` before `launch_all.sh`); that deletes the saved
 snapshot and writes a new empty one so no stale map leaks into the new run.
-ROSA's `find_nearest_frontier()` reads `/map` to record one fixed
+ROSA's `find_farthest_frontier()` reads `/map` to record the farthest fixed
 free-to-unknown boundary target and can start from an empty map; later calls
 keep returning that same world point through map changes until the robot
-reaches it. ROSA approaches toys with the motion primitives using the relative
-distance and bearing from `check_for_toy`, not a planner. Start the browser
-viewer:
+reaches it. The chosen coordinate is published on `/frontier_target` and shown
+as an orange crosshair in the browser viewer. ROSA approaches toys with the
+motion primitives using the relative distance and bearing from
+`check_for_toy`, not a planner. Start the browser viewer:
 
 ```bash
 ros2 run dog_toy_finder_mapping map_webserver

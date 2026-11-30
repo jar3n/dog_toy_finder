@@ -96,7 +96,7 @@ EXPECTED_TOOLS = [
     "turn_left",
     "turn_right",
     "check_for_toy",
-    "find_nearest_frontier",
+    "find_farthest_frontier",
 ]
 LEGACY_TOOLS = [
     "get_pose",
@@ -180,6 +180,7 @@ class FakeRobot:
         self.pose_state = list(pose)
         self.mover = FakeMover(self.pose_state)
         self.grid_map = grid
+        self.frontier_updates = []
 
     def ready(self, timeout=8.0):
         return True
@@ -192,6 +193,11 @@ class FakeRobot:
 
     def grid(self):
         return self.grid_map
+
+    def publish_frontier(self, x=None, y=None):
+        self.frontier_updates.append(
+            None if x is None or y is None else (float(x), float(y))
+        )
 
 
 class VersionedFakeRobot(FakeRobot):
@@ -262,7 +268,7 @@ class SixToolTests(unittest.TestCase):
             self.assertIn(name, text)
         self.assertIn("go find the green ball toy", text.lower())
         self.assertIn("check_for_toy('green ball')", text)
-        self.assertIn("find_nearest_frontier()", text)
+        self.assertIn("find_farthest_frontier()", text)
         self.assertIn("relative to the robot", text.lower())
         self.assertIn("bearing", text.lower())
         self.assertIn("frontier target", text.lower())
@@ -313,7 +319,7 @@ class SixToolTests(unittest.TestCase):
         out = tools.check_for_toy("blue bone")
         self.assertIn("no toy visible", out)
         self.assertIn("did not move", out)
-        self.assertIn("find_nearest_frontier()", out)
+        self.assertIn("find_farthest_frontier()", out)
         self.assertNotIn("Drove to frontier", out)
         self.assertEqual(vision.asks, ["blue bone"])
         self.assertEqual(robot.mover.turns, [])
@@ -323,7 +329,7 @@ class SixToolTests(unittest.TestCase):
     def test_check_for_toy_preserves_the_saved_frontier_snapshot(self):
         robot = FakeRobot(grid=FakeGrid())
         _robot_holder["robot"] = robot
-        tools.find_nearest_frontier()
+        tools.find_farthest_frontier()
         snapshot = dict(tools._TOOL_STATE["frontier"])
         self.assertIsNotNone(snapshot)
 
@@ -332,13 +338,13 @@ class SixToolTests(unittest.TestCase):
         self.assertEqual(tools._TOOL_STATE["frontier"], snapshot)
         self.assertEqual(tools._TOOL_STATE["explorations"], 1)
 
-    def test_find_nearest_frontier_reports_snapshot_without_moving(self):
+    def test_find_farthest_frontier_reports_snapshot_without_moving(self):
         robot = FakeRobot(grid=FakeGrid())
         _robot_holder["robot"] = robot
 
-        out = tools.find_nearest_frontier()
+        out = tools.find_farthest_frontier()
 
-        self.assertIn("Nearest frontier at", out)
+        self.assertIn("Farthest frontier at", out)
         self.assertIn("Recorded this target from the /map snapshot", out)
         self.assertIn("Suggested primitives:", out)
         self.assertIn("The robot did not move", out)
@@ -347,16 +353,21 @@ class SixToolTests(unittest.TestCase):
         self.assertEqual(robot.mover.straights, [])
         snapshot = tools._TOOL_STATE["frontier"]
         self.assertIsNotNone(snapshot)
+        self.assertEqual(
+            robot.frontier_updates[-1], (snapshot["x"], snapshot["y"])
+        )
+        self.assertIn("map cell (row %d, col %d)" % (
+            snapshot["row"], snapshot["col"]), out)
 
     def test_frontier_target_stays_fixed_when_the_map_changes(self):
         robot = FakeRobot(grid=FakeGrid())
         _robot_holder["robot"] = robot
-        first = tools.find_nearest_frontier()
+        first = tools.find_farthest_frontier()
         snapshot = dict(tools._TOOL_STATE["frontier"])
-        self.assertIn("Nearest frontier at", first)
+        self.assertIn("Farthest frontier at", first)
 
         # Replace the map with a different free region. A fresh query would
-        # choose a different nearest frontier, but the saved target must stay.
+        # choose a different farthest frontier, but the saved target must stay.
         replacement = FakeGrid()
         replacement.data = [-1] * 400
         for row in range(2, 9):
@@ -364,63 +375,67 @@ class SixToolTests(unittest.TestCase):
                 replacement.data[row * replacement.info.width + col] = 0
         robot.grid_map = replacement
 
-        second = tools.find_nearest_frontier()
-        self.assertIn("Continuing to the saved frontier snapshot", second)
+        second = tools.find_farthest_frontier()
+        self.assertIn("Continuing to the saved farthest-frontier snapshot", second)
         self.assertIn(
             "target stays fixed even if the live frontier changes", second
         )
         self.assertEqual(tools._TOOL_STATE["frontier"], snapshot)
         self.assertEqual(tools._TOOL_STATE["explorations"], 1)
+        self.assertEqual(
+            robot.frontier_updates[-1], (snapshot["x"], snapshot["y"])
+        )
         self.assertEqual(robot.mover.turns, [])
         self.assertEqual(robot.mover.straights, [])
 
     def test_frontier_target_is_refreshed_after_the_robot_reaches_it(self):
         robot = FakeRobot(grid=FakeGrid())
         _robot_holder["robot"] = robot
-        tools.find_nearest_frontier()
+        tools.find_farthest_frontier()
         first = dict(tools._TOOL_STATE["frontier"])
 
         robot.set_pose(first["x"], first["y"])
-        out = tools.find_nearest_frontier()
+        out = tools.find_farthest_frontier()
 
-        self.assertIn("Nearest frontier at", out)
+        self.assertIn("Farthest frontier at", out)
         self.assertEqual(tools._TOOL_STATE["explorations"], 2)
         self.assertNotEqual(tools._TOOL_STATE["frontier"], first)
 
     def test_frontier_target_is_replaced_when_it_becomes_occupied(self):
         robot = FakeRobot(grid=FakeGrid())
         _robot_holder["robot"] = robot
-        tools.find_nearest_frontier()
+        tools.find_farthest_frontier()
         first = dict(tools._TOOL_STATE["frontier"])
 
         robot.grid_map.block(first["row"], first["col"])
-        out = tools.find_nearest_frontier()
+        out = tools.find_farthest_frontier()
 
-        self.assertIn("Nearest frontier at", out)
+        self.assertIn("Farthest frontier at", out)
         self.assertEqual(tools._TOOL_STATE["explorations"], 2)
         self.assertNotEqual(tools._TOOL_STATE["frontier"], first)
 
-    def test_find_nearest_frontier_without_a_map_does_not_move(self):
+    def test_find_farthest_frontier_without_a_map_does_not_move(self):
         robot = FakeRobot(grid=None)
         _robot_holder["robot"] = robot
 
-        out = tools.find_nearest_frontier()
+        out = tools.find_farthest_frontier()
 
         self.assertIn("No /map occupancy grid", out)
         self.assertEqual(tools._TOOL_STATE["explorations"], 0)
+        self.assertEqual(robot.frontier_updates[-1], None)
         self.assertEqual(robot.mover.turns, [])
         self.assertEqual(robot.mover.straights, [])
 
-    def test_find_nearest_frontier_continues_snapshot_without_a_live_map(self):
+    def test_find_farthest_frontier_continues_snapshot_without_a_live_map(self):
         robot = FakeRobot(grid=FakeGrid())
         _robot_holder["robot"] = robot
-        tools.find_nearest_frontier()
+        tools.find_farthest_frontier()
         snapshot = dict(tools._TOOL_STATE["frontier"])
         robot.grid_map = None
 
-        out = tools.find_nearest_frontier()
+        out = tools.find_farthest_frontier()
 
-        self.assertIn("Continuing to the saved frontier snapshot", out)
+        self.assertIn("Continuing to the saved farthest-frontier snapshot", out)
         self.assertEqual(tools._TOOL_STATE["frontier"], snapshot)
 
     def test_leg_commands_respect_primitive_limits(self):

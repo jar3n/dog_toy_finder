@@ -1,7 +1,7 @@
 # End-to-end search workflow tests
 
 These run the deterministic search nodes (`autonomous_search`, `toy_search`)
-and the ROSA `check_for_toy` / `find_nearest_frontier()` workflow (information
+and the ROSA `check_for_toy` / `find_farthest_frontier()` workflow (information
 only toy checks, relative toy reporting, fixed-snapshot frontier reporting, and
 exploration through the motion primitives) against a
 **fake robot**, **fake `/map` and `/map_sources`**,
@@ -24,7 +24,7 @@ Or one scenario at a time:
 ```
 
 The full suite takes several minutes. The ROSA scenarios use one or two
-information-only toy checks; the no-toy case calls `find_nearest_frontier()`
+information-only toy checks; the no-toy case calls `find_farthest_frontier()`
 between them, so they are much shorter than the multi-loop deterministic
 searches.
 
@@ -50,7 +50,7 @@ docker run --rm --network host -v .:/workspace \
 | `multitarget` | `target="red ball,blue bone"`: only the visible kind is found, labelled correctly |
 | `rosa_check` | ROSA `check_for_toy("green ball")` makes one vision query without turning or driving and reports the toy's distance and bearing relative to the robot; motion primitives then approach it |
 | `rosa_multi` | ROSA `check_for_toy("red ball,blue bone")` keeps the visible toy's label and reports its relative position; motion primitives then approach it |
-| `rosa_none` | Nothing visible in `check_for_toy()`; `find_nearest_frontier()` records a fixed `/map` frontier target without moving, a primitive drives there, the target stays fixed across a second query, then a second check still finds nothing |
+| `rosa_none` | Nothing visible in `check_for_toy()`; `find_farthest_frontier()` records the farthest fixed `/map` frontier target without moving and publishes its coordinate on `/frontier_target`, a primitive drives there, the target stays fixed across a second query, then a second check still finds nothing |
 
 Each scenario prints `PASS`/`FAIL` per check and exits non-zero on failure.
 Deterministic-search CSV artifacts land in the container's

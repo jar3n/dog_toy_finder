@@ -1,13 +1,14 @@
 """ROSA's six agent-facing tools for the Dog Toy Finder.
 
 The agent sees ``forward``, ``reverse``, ``turn_left``, ``turn_right``,
-``check_for_toy``, and ``find_nearest_frontier``. Every movement is made with
+``check_for_toy``, and ``find_farthest_frontier``. Every movement is made with
 the four motion primitives; ``check_for_toy`` is information only, asking vision
 once from the current heading and reporting where the toy is relative to the
-robot without turning or driving. ``find_nearest_frontier`` reports a specific
-frontier target from one ``/map`` snapshot without moving, and keeps returning
-that same target while the map changes until the robot reaches it. Vision
-interpretation and hidden frontier state stay behind the tools.
+robot without turning or driving. ``find_farthest_frontier`` reports the
+farthest frontier target from one ``/map`` snapshot without moving, keeps
+returning that same target while the map changes until the robot reaches it,
+and publishes its world coordinate on ``/frontier_target`` for the map viewer.
+Vision interpretation and hidden frontier state stay behind the tools.
 Every argument is validated, every move is approved by default, and each move
 reports what the fused EKF estimate measured and tells the agent when the IR
 safety rule fired. ROS 2 publishing and spinning live in ``robot.py``; this file
@@ -294,6 +295,17 @@ def _frontier_is_stale(robot, snapshot):
     return value is not None and value >= navigation.DEFINITE_OCCUPIED
 
 
+def _show_frontier(robot, snapshot) -> None:
+    """Publish the saved target for the map viewer, or clear it with no target."""
+    publish = getattr(robot, "publish_frontier", None)
+    if publish is None:
+        return
+    if snapshot is None:
+        publish(None, None)
+    else:
+        publish(snapshot["x"], snapshot["y"])
+
+
 def _frontier_snapshot(robot):
     """Return the saved frontier, choosing one new /map snapshot when needed."""
     snapshot = _TOOL_STATE["frontier"]
@@ -303,7 +315,7 @@ def _frontier_snapshot(robot):
     grid = robot.grid() if hasattr(robot, "grid") else None
     if grid is None:
         return None, False
-    target = navigation.nearest_frontier(
+    target = navigation.farthest_frontier(
         grid, robot.pose(), min_distance=FRONTIER_MIN_DISTANCE
     )
     if target is None:
@@ -321,16 +333,18 @@ def _frontier_snapshot(robot):
 
 
 @tool
-def find_nearest_frontier() -> str:
-    """Report one fixed /map frontier target without moving the robot.
+def find_farthest_frontier() -> str:
+    """Report the farthest fixed /map frontier target without moving.
 
-    The first call records a specific footprint-safe boundary point from the
-    current /map snapshot. Later calls keep returning that same world point even
-    if the live map or its nearest frontier changes, so the robot continues to
-    the frontier it started toward. A new target is chosen only after the robot
-    reaches the saved point or the point becomes definitely occupied. No motor
-    command is issued: use turn_left, turn_right, and forward to reach the
-    frontier, then call check_for_toy(target) again.
+    The first call records the footprint-safe boundary point farthest from the
+    robot in the current /map snapshot. Later calls keep returning that same
+    world point even if the live map or its farthest frontier changes, so the
+    robot continues to the frontier it started toward. A new target is chosen
+    only after the robot reaches the saved point or the point becomes definitely
+    occupied. The selected world coordinate is published on /frontier_target so
+    the map viewer can display it. No motor command is issued: use turn_left,
+    turn_right, and forward to reach the frontier, then call
+    check_for_toy(target) again.
     """
     robot, error = _ready_or_error()
     if error is not None:
@@ -341,6 +355,7 @@ def find_nearest_frontier() -> str:
 
     snapshot, fresh = _frontier_snapshot(robot)
     if snapshot is None:
+        _show_frontier(robot, None)
         if (robot.grid() if hasattr(robot, "grid") else None) is None:
             return (
                 "No /map occupancy grid was available, so no frontier could "
@@ -349,6 +364,7 @@ def find_nearest_frontier() -> str:
         return (
             "No frontier was available on /map. The robot did not move."
         )
+    _show_frontier(robot, snapshot)
 
     distance, bearing = distance_and_bearing(
         pose, snapshot["x"], snapshot["y"]
@@ -357,19 +373,21 @@ def find_nearest_frontier() -> str:
     commands = _leg_commands(distance, bearing)
     if fresh:
         lead = (
-            "Nearest frontier at (%.2f, %.2f): %.2f m away, %.1f deg %s of "
-            "the current heading. Recorded this target from the /map snapshot "
-            "now; later map changes will not move it."
-            % (snapshot["x"], snapshot["y"], distance,
-               abs(math.degrees(bearing)), side)
+            "Farthest frontier at world (%.2f, %.2f), map cell (row %d, "
+            "col %d): %.2f m away, %.1f deg %s of the current heading. "
+            "Recorded this target from the /map snapshot now; later map "
+            "changes will not move it."
+            % (snapshot["x"], snapshot["y"], snapshot["row"],
+               snapshot["col"], distance, abs(math.degrees(bearing)), side)
         )
     else:
         lead = (
-            "Continuing to the saved frontier snapshot at (%.2f, %.2f): "
-            "%.2f m away, %.1f deg %s of the current heading. The target stays "
-            "fixed even if the live frontier changes."
-            % (snapshot["x"], snapshot["y"], distance,
-               abs(math.degrees(bearing)), side)
+            "Continuing to the saved farthest-frontier snapshot at world "
+            "(%.2f, %.2f), map cell (row %d, col %d): %.2f m away, %.1f deg "
+            "%s of the current heading. The target stays fixed even if the "
+            "live frontier changes."
+            % (snapshot["x"], snapshot["y"], snapshot["row"],
+               snapshot["col"], distance, abs(math.degrees(bearing)), side)
         )
     return (
         "%s Suggested primitives: %s. The robot did not move; use turn_left, "
@@ -410,7 +428,7 @@ def check_for_toy(target: str = "") -> str:
         return (
             "Toy check for '%s' from the current heading: no toy visible. The "
             "robot did not move. Turn with turn_left or turn_right and call "
-            "check_for_toy('%s') again, or call find_nearest_frontier() to "
+            "check_for_toy('%s') again, or call find_farthest_frontier() to "
             "explore." % (toy, toy)
         )
 
@@ -438,6 +456,6 @@ __all__ = [
     "turn_left",
     "turn_right",
     "check_for_toy",
-    "find_nearest_frontier",
+    "find_farthest_frontier",
     "close_vision",
 ]

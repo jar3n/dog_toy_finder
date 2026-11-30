@@ -17,7 +17,7 @@ import math
 import threading
 
 import rclpy
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import PoseArray, Twist
 from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
@@ -145,6 +145,22 @@ class FakeMap(Node):
         source_msg = Int8MultiArray()
         source_msg.data = sources
         self.source_pub.publish(source_msg)
+
+
+class FakeFrontier(Node):
+    """Records the latest /frontier_target coordinate published by ROSA."""
+
+    def __init__(self, node_name="fake_frontier"):
+        super().__init__(node_name)
+        self.latest = None
+        self.count = 0
+        self.create_subscription(PoseArray, "/frontier_target", self.on_target,
+                                 qos_profile_sensor_data)
+
+    def on_target(self, msg):
+        self.latest = ([(pose.position.x, pose.position.y)
+                        for pose in msg.poses] or None)
+        self.count += 1
 
 
 class FakeVision(Node):

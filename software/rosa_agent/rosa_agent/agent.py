@@ -67,7 +67,7 @@ def build_agent(model: str = None, streaming: bool = False) -> ROSA:
             tools.turn_left,
             tools.turn_right,
             tools.check_for_toy,
-            tools.find_nearest_frontier,
+            tools.find_farthest_frontier,
         ],
         prompts=build_prompts(),
         verbose=True,

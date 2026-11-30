@@ -12,7 +12,7 @@ the model, prompts, and tools can change without touching the control stack.
 | `rosa_agent/prompts.py` | robot persona, capabilities, and safety instructions |
 | `rosa_agent/robot.py` | owns the rclpy node, spins it on a background thread, and caches `/map` |
 | `rosa_agent/navigation.py` | pure-Python frontier detection, probabilistic occupancy scoring, and footprint inflation |
-| `rosa_agent/tools.py` | six agent-facing tools: forward, reverse, turn_left, turn_right, check_for_toy, find_nearest_frontier |
+| `rosa_agent/tools.py` | six agent-facing tools: forward, reverse, turn_left, turn_right, check_for_toy, find_farthest_frontier |
 | `rosa_agent/trial_log.py` | writes planning comparison rows to the shared trial CSV |
 | `rosa_agent/__main__.py` | interactive command-line loop |
 | `tests/test_agent_tools.py` | pure-Python tool, prompt, and search-behaviour tests |
@@ -40,18 +40,20 @@ green ball toy.” ROSA extracts that description and calls `check_for_toy(targe
    to refresh the distance and bearing. Every move is a motion primitive; there
    is no separate approach or path-planning tool.
 3. If nothing is visible, ROSA turns in place with the primitives and checks
-   again. If the toy still does not appear, it calls `find_nearest_frontier()`.
-   The first call records one specific known/traversable-unknown boundary point
+   again. If the toy still does not appear, it calls `find_farthest_frontier()`.
+   The first call records the farthest known/traversable-unknown boundary point
    from the current `/map` snapshot. Later calls return that same world point and
-   suggested primitives even when the live map or nearest frontier changes, so
-   the robot keeps moving to the frontier it started toward. A new snapshot is
+   suggested primitives even when the live map or its farthest frontier changes,
+   so the robot keeps moving to the frontier it started toward. A new snapshot is
    chosen only after the robot reaches the point or it becomes definitely
    occupied. This works from a map that contains only the robot's current cell.
+   The selected coordinate is published on `/frontier_target` and drawn as an
+   orange crosshair in the browser map.
 
 The mapper builds `/map` from odometry, IR, and vision while this happens. Only
 the six tools above are visible to the model; localization, mapping, and
 frontier selection stay behind them. The four primitives are the only motion
-interface; `check_for_toy` is information only, and `find_nearest_frontier`
+interface; `check_for_toy` is information only, and `find_farthest_frontier`
 never moves.
 
 ## Prerequisites
@@ -109,10 +111,11 @@ whether the toy is visible, with its distance and bearing relative to the robot,
 without turning or driving. ROSA then calls `turn_left`/`turn_right` and
 `forward` to approach it, and checks again to refresh the relative position. If
 nothing is visible it turns in place and checks again; if it still sees nothing,
-ROSA calls `find_nearest_frontier()` to record one specific
+ROSA calls `find_farthest_frontier()` to record the farthest
 known/traversable-unknown boundary point on `/map` — including from an empty
 map — drives there with primitives, then checks again. The saved frontier target
-does not move when the live frontier changes. Each move has its own approval.
+does not move when the live frontier changes, and the viewer shows it as an
+orange crosshair. Each move has its own approval.
 
 ## Comparing LLMs
 
@@ -186,7 +189,7 @@ python3 -m rosa_agent --model mistral
 | `turn_left` | `degrees` | turn left in place up to 180 deg |
 | `turn_right` | `degrees` | turn right in place up to 180 deg |
 | `check_for_toy` | `target` (optional) | information only: ask vision once from the current heading and report whether the toy is visible, with its distance and bearing relative to the robot; do not turn, drive, or aim |
-| `find_nearest_frontier` | none | record and report one fixed footprint-safe `/map` frontier target, its bearing, and suggested primitives without moving; keep that target through map changes until reached |
+| `find_farthest_frontier` | none | record and report the farthest fixed footprint-safe `/map` frontier target, its bearing, and suggested primitives without moving; publish its coordinate on `/frontier_target` for the live map; keep that target through map changes until reached |
 
 ### Frontier snapshot policy for an unmapped, changing space
 
@@ -199,12 +202,14 @@ variables below when using a different robot. A chosen frontier is never inside
 an inflated obstacle; cells with values 1..99 can be frontiers, and unknown
 cells are traversable.
 
-`find_nearest_frontier()` selects one boundary point from a single `/map`
-snapshot and stores it in hidden state. Every later call reports that same world
-point, recalculated from the robot's current pose, even if the map or its
-nearest frontier changes. The target is replaced only when the robot comes
-within 0.20 m of it or the cell becomes definitely occupied. This lets ROSA
-drive to a frontier without the target moving underneath it.
+`find_farthest_frontier()` selects the boundary point farthest from the robot
+in a single `/map` snapshot and stores it in hidden state. Every later call
+reports that same world point, recalculated from the robot's current pose, even
+if the map or its farthest frontier changes. The target is replaced only when
+the robot comes within 0.20 m of it or the cell becomes definitely occupied.
+This lets ROSA drive to a frontier without the target moving underneath it. The
+tool publishes the coordinate on `/frontier_target`; `map_webserver` serves it
+as `/frontier.json`, and the browser draws it as an orange crosshair.
 `check_for_toy` is information only and leaves the saved frontier snapshot
 untouched, so checking for the toy while driving to a frontier does not reset
 the target. The Pico IR reflex remains the last-resort collision layer for
@@ -241,9 +246,9 @@ window follows before autonomous commands resume.
 | `ROSA_ROBOT_WIDTH_M` | `0.16` | robot width in metres used to inflate definite occupied cells |
 | `ROSA_ROBOT_LENGTH_M` | `0.18` | robot length in metres used to inflate definite occupied cells |
 | `ROSA_CLEARANCE_MARGIN_M` | `0.03` | extra clearance beyond the robot footprint, in metres |
-| `ROSA_CLEARANCE_WEIGHT` | `3.0` | frontier penalty for cells close to inflated obstacles |
-| `ROSA_UNKNOWN_COST_WEIGHT` | `5.0` | extra frontier score for traversable but unmapped cells |
-| `ROSA_OCCUPANCY_WEIGHT` | `3.0` | extra frontier score scaling with occupancy probability 1..99 |
+| `ROSA_CLEARANCE_WEIGHT` | `3.0` | tie-break penalty for equally distant frontier cells close to inflated obstacles |
+| `ROSA_UNKNOWN_COST_WEIGHT` | `5.0` | tie-break penalty for equally distant unknown frontier cells |
+| `ROSA_OCCUPANCY_WEIGHT` | `3.0` | tie-break penalty scaling with occupancy probability 1..99 |
 
 ## Tests
 
@@ -263,7 +268,7 @@ python3 -m unittest discover -s tests
   reported distance is close enough for the task.
 - Vision processing, single stereo-pair capture, frontier snapshot selection,
   footprint-aware clearance scoring, primitive commands, and toy state are
-  handled behind `check_for_toy` and `find_nearest_frontier()`. `find_nearest_frontier()`
+  handled behind `check_for_toy` and `find_farthest_frontier()`. `find_farthest_frontier()`
   keeps one saved target point through map changes so a moving frontier cannot
   leave the robot with no goal. The map is an exploration aid, not the sole
   collision sensor: the Pico IR reflex blocks forward commands when an obstacle
