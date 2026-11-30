@@ -111,14 +111,15 @@ repeatable comparisons.
 ### Planning trials
 
 `rosa_agent` appends one row per prompt and model, including the reply, the
-wall-clock time, and the tools the model called. Its seven tools are `forward`,
-`reverse`, `turn_left`, `turn_right`, `scan`, `find_nearest_frontier`, and
-`drive_to_toy`; `scan` only searches. After a find, `drive_to_toy()` plans a
-footprint-safe route that prefers high-confidence free space, executes it with
-motion primitives, and uses a fresh IR/depth/agreement label on `/map_sources`
-as the arrival signal. `/map` carries occupancy probability, not source labels.
-If no toy is visible, the model can call `find_nearest_frontier()`, drive there with
-primitives, and scan again. Comparison
+wall-clock time, and the tools the model called. Its six tools are `forward`,
+`reverse`, `turn_left`, `turn_right`, `check_for_toy`, and
+`find_nearest_frontier`; `check_for_toy` is information only and reports whether
+the toy is visible, with its distance and bearing relative to the robot, without
+turning or driving. The model approaches with the motion primitives and checks
+again to refresh the relative position; there is no separate path-planning or
+approach tool. If no toy is visible, the model can turn in place and check
+again, or call `find_nearest_frontier()`, drive to the fixed target it reports,
+and then check again. Comparison
 models are loaded and unloaded one at a time so each gets all the available
 VRAM:
 

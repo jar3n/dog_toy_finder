@@ -1,22 +1,17 @@
-"""ROSA's seven agent-facing tools for the Dog Toy Finder.
+"""ROSA's six agent-facing tools for the Dog Toy Finder.
 
 The agent sees ``forward``, ``reverse``, ``turn_left``, ``turn_right``,
-``scan``, ``find_nearest_frontier``, and ``drive_to_toy``. Every movement is
-made with the four motion primitives; ``scan`` is the only tool that moves on
-its own, as an eight-stop sweep. A scan records both the toy position and any
-vision obstacle position, but does not drive or aim. ``find_nearest_frontier``
-reports the nearest footprint-safe known/unknown boundary on /map without
-moving. ``drive_to_toy`` follows a footprint-safe route by calling the same
-primitive implementations as ``forward``/``turn_left``/etc.; arrival is decided
-from a fresh IR/depth/agreement provenance cell in the mapper's /map_sources
-layer, aligned with /map geometry. /map carries occupancy probabilities, not
-source labels; its 75/85 values are traversable risks, not arrival evidence. Fresh
-stereo-pair capture, vision interpretation, planning, and hidden toy/obstacle
-state stay behind the tools.
-Every argument is validated, every move is approved by default, and each
-result reports what the fused EKF estimate measured and tells the agent when
-the IR safety rule fired. ROS 2 publishing and spinning live in ``robot.py``;
-this file is the agent-facing layer.
+``check_for_toy``, and ``find_nearest_frontier``. Every movement is made with
+the four motion primitives; ``check_for_toy`` is information only, asking vision
+once from the current heading and reporting where the toy is relative to the
+robot without turning or driving. ``find_nearest_frontier`` reports a specific
+frontier target from one ``/map`` snapshot without moving, and keeps returning
+that same target while the map changes until the robot reaches it. Vision
+interpretation and hidden frontier state stay behind the tools.
+Every argument is validated, every move is approved by default, and each move
+reports what the fused EKF estimate measured and tells the agent when the IR
+safety rule fired. ROS 2 publishing and spinning live in ``robot.py``; this file
+is the agent-facing layer.
 """
 
 import math
@@ -25,36 +20,19 @@ import time
 
 from langchain_core.tools import tool
 
-from dog_toy_finder_data import toy_geometry
 from dog_toy_finder_motion.mover import local_change
 from dog_toy_finder_motion.transforms import distance_and_bearing, wrap_angle
 
 from . import navigation
 from .robot import get_robot
 from .vision import get_vision
-from .vision_tools import (
-    MAX_TARGET_LEN, close_vision, visible_obstacles, visible_toy,
-)
+from .vision_tools import MAX_TARGET_LEN, close_vision, visible_toy
 
 MAX_DISTANCE = 2.0        # m per forward primitive
 MAX_TURN_DEGREES = 180.0  # deg per turn primitive
-SCAN_STEP_DEGREES = 45.0  # one stereo-pair stop per 45 degrees
-SCAN_STOPS = 8            # 8 x 45 degrees = a full 360-degree sweep
-TOY_MERGE_RADIUS = 0.25   # m: same toy when two stops place it this close
 FRONTIER_MIN_DISTANCE = 0.35  # m: do not explore back into the current cell
-TOY_STOP_DISTANCE = 0.45      # m: approach close enough for map-based arrival
+FRONTIER_REACHED_M = 0.20     # m: choose a new snapshot once this close
 LEG_TOLERANCE = 0.05      # m / deg: skip negligible primitive steps
-
-# /map_sources provenance labels written by the occupancy mapper from real
-# sensor observations (map_storage.py). Values 75/85/100 are depth, sensor
-# agreement, and IR evidence. Toy markers (60), vision obstacles (70), and
-# vision-free (65) are memory or mere risk, not arrival evidence. /map now holds
-# full occupancy probabilities, so 75/85 there are traversable risks.
-SENSOR_SOURCE_VALUES = frozenset((75, 85, 100))
-SENSOR_MAP_VALUES = SENSOR_SOURCE_VALUES  # backwards-compatible alias
-ARRIVAL_MAP_RADIUS = 0.60    # m: sensor cell must be near both robot and toy
-MAP_ARRIVAL_TIMEOUT = 2.0    # s: wait for the mapper's periodic /map publish
-MAP_POLL_INTERVAL = 0.20     # s: poll cadence while waiting for a new grid
 APPROVAL_ENV = "ROSA_REQUIRE_APPROVAL"
 REQUIRE_APPROVAL = os.environ.get(APPROVAL_ENV, "1").strip().lower() not in (
     "0",
@@ -63,17 +41,11 @@ REQUIRE_APPROVAL = os.environ.get(APPROVAL_ENV, "1").strip().lower() not in (
     "off",
 )
 
-# Hidden behind scan()/find_nearest_frontier()/drive_to_toy(): the agent never
-# sees or edits this state directly.
-_SCAN_STATE = {
-    "target": "",
-    "toys": [],
-    "obstacles": [],
-    "stop_count": 0,
-    "explorations": 0,  # frontier queries made so far
+# Hidden behind the tools: the agent never sees or edits this state directly.
+_TOOL_STATE = {
+    "explorations": 0,  # frontier snapshots selected so far
+    "frontier": None,   # fixed world target chosen from one /map snapshot
 }
-OBSTACLE_MERGE_RADIUS = 0.20  # m: same obstacle seen from two stops
-MAX_RECORDED_OBSTACLES = 24
 
 
 def _number(text):
@@ -153,10 +125,10 @@ def _report(robot, start, description: str, ir_notice: bool = True) -> str:
     return text + (_ir_safety_notice(robot) if ir_notice else "")
 
 
-# The four motion primitives. High-level tools call these same functions with
-# approved=True so every movement still goes through a primitive implementation.
+# The four motion primitives. Each one validates, asks for approval, and reports
+# the measured fused-estimate change.
 
-def _drive_step(robot, word: str, meters, approved: bool = False) -> str:
+def _drive_step(robot, word: str, meters) -> str:
     """Validate, approve, and execute one forward/reverse primitive."""
     distance = _number(meters)
     if distance is None:
@@ -173,7 +145,7 @@ def _drive_step(robot, word: str, meters, approved: bool = False) -> str:
     robot, error = _ready_or_error()
     if error is not None:
         return error
-    if not approved and not _approved("Drive %s %.2f m" % (word, distance)):
+    if not _approved("Drive %s %.2f m" % (word, distance)):
         return "The human declined. The robot did not move."
 
     start = robot.pose()
@@ -181,7 +153,7 @@ def _drive_step(robot, word: str, meters, approved: bool = False) -> str:
     return _report(robot, start, "Drove %s %.2f m" % (word, distance))
 
 
-def _turn_step(robot, word: str, degrees, approved: bool = False) -> str:
+def _turn_step(robot, word: str, degrees) -> str:
     """Validate, approve, and execute one turn_left/turn_right primitive."""
     angle = _number(degrees)
     if angle is None:
@@ -199,7 +171,7 @@ def _turn_step(robot, word: str, degrees, approved: bool = False) -> str:
     robot, error = _ready_or_error()
     if error is not None:
         return error
-    if not approved and not _approved("Turn %s %.1f deg" % (word, abs(angle))):
+    if not _approved("Turn %s %.1f deg" % (word, abs(angle))):
         return "The human declined. The robot did not move."
 
     start = robot.pose()
@@ -265,94 +237,6 @@ def _default_target() -> str:
     return "dog toy"
 
 
-def _remember_toy(pose, toy) -> bool:
-    """Add a scanned toy to hidden state unless it duplicates a prior estimate."""
-    placement = toy_geometry.place(
-        pose[0], pose[1], pose[2], toy["distance_m"], toy["bearing_deg"]
-    )
-    tx, ty = placement["x"], placement["y"]
-    for previous in _SCAN_STATE["toys"]:
-        if math.hypot(previous["x"] - tx, previous["y"] - ty) <= TOY_MERGE_RADIUS:
-            return False
-    _SCAN_STATE["toys"].append({
-        "x": tx,
-        "y": ty,
-        "label": toy["label"],
-        "distance_m": toy["distance_m"],
-        "bearing_deg": toy["bearing_deg"],
-    })
-    return True
-
-
-def _remember_obstacle(pose, obstacle):
-    """Add a vision-reported obstacle to hidden scan state, merging repeats."""
-    placement = toy_geometry.place(
-        pose[0], pose[1], pose[2], obstacle["distance_m"],
-        obstacle["bearing_deg"],
-    )
-    tx, ty = placement["x"], placement["y"]
-    for previous in _SCAN_STATE["obstacles"]:
-        if math.hypot(previous["x"] - tx, previous["y"] - ty) <= OBSTACLE_MERGE_RADIUS:
-            return False
-    if len(_SCAN_STATE["obstacles"]) >= MAX_RECORDED_OBSTACLES:
-        return False
-    _SCAN_STATE["obstacles"].append({
-        "x": tx,
-        "y": ty,
-        "label": obstacle["label"],
-        "distance_m": obstacle["distance_m"],
-        "bearing_deg": obstacle["bearing_deg"],
-        "estimated": obstacle.get("estimated", False),
-    })
-    return True
-
-
-def _closest_toy(robot):
-    """Return ``(distance, bearing, toy)`` for the nearest scanned toy."""
-    toys = list(_SCAN_STATE["toys"])
-    pose = robot.pose()
-    if not toys or pose is None:
-        return None
-    ranked = []
-    for item in toys:
-        distance, bearing = distance_and_bearing(pose, item["x"], item["y"])
-        ranked.append((distance, bearing, item))
-    return min(ranked, key=lambda row: row[0])
-
-
-def _sweep_once(robot, toy):
-    """Perform one eight-stop sweep and return stops, counts, and stop reason."""
-    seen_at = []
-    captures = 0
-    turns = 0
-    reason = ""
-    _SCAN_STATE["stop_count"] = 0
-    try:
-        for stop in range(1, SCAN_STOPS + 1):
-            pose = robot.pose()
-            result = get_vision().ask(toy)
-            captures += 1
-            _SCAN_STATE["stop_count"] = captures
-            if result is None or result.get("error"):
-                reason = "vision did not return a result"
-                break
-            toy_seen = visible_toy(result, toy)
-            if toy_seen is not None and pose is not None:
-                seen_at.append(stop)
-                _remember_toy(pose, toy_seen)
-            if pose is not None:
-                for obstacle in visible_obstacles(result):
-                    _remember_obstacle(pose, obstacle)
-            if robot.mover.obstacle_ahead():
-                reason = "the IR sensor saw an obstacle, so the sweep did not turn"
-                break
-            robot.mover.turn(math.radians(SCAN_STEP_DEGREES))
-            turns += 1
-    finally:
-        robot.mover.stop()
-    return seen_at, captures, turns, reason
-
-
 def _leg_commands(distance, bearing_rad):
     """Split one world-frame leg into bounded primitive commands."""
     commands = []
@@ -380,14 +264,6 @@ def _command_text(commands):
     return ", ".join(parts) or "none"
 
 
-def _planning_grid(robot):
-    """Overlay hidden vision obstacles on the latest /map grid."""
-    grid = robot.grid() if hasattr(robot, "grid") else None
-    if grid is None:
-        return None
-    return navigation.overlay_obstacles(grid, _SCAN_STATE["obstacles"])
-
-
 def _grid_version(robot):
     """Return the /map message count when the robot session exposes one."""
     getter = getattr(robot, "grid_version", None)
@@ -399,270 +275,119 @@ def _grid_version(robot):
         return None
 
 
-def _sensor_map_arrival(robot, target, since_version=None):
-    """Find a fresh IR/depth/agreement source cell beside robot and toy.
-
-    Provenance comes from /map_sources: 100 is IR, 75 is stereo depth, and 85 is
-    sensor agreement. /map supplies the grid geometry and occupancy
-    probabilities; its values are never treated as source labels. Vision-only
-    toy markers (60), vision obstacles (70), and vision-free (65) are excluded
-    because they are memory or mere risk, not fresh arrival evidence.
-    """
-    grid = robot.grid() if hasattr(robot, "grid") else None
-    sources = robot.sources() if hasattr(robot, "sources") else None
+def _frontier_is_stale(robot, snapshot):
+    """True when the saved target is reached or now definitely occupied."""
     pose = robot.pose()
-    if grid is None or sources is None or pose is None:
-        return None
-    if since_version is not None:
-        version = _grid_version(robot)
-        if version is not None and version <= since_version:
-            return None
+    if pose is None:
+        return True
+    if math.hypot(pose[0] - snapshot["x"], pose[1] - snapshot["y"]) <= (
+            FRONTIER_REACHED_M):
+        return True
+    grid = robot.grid() if hasattr(robot, "grid") else None
     meta = navigation._meta(grid)
     if meta is None:
-        return None
-    width, height = int(meta["width"]), int(meta["height"])
-    source_data = getattr(sources, "data", None)
-    if source_data is None or len(source_data) < width * height:
-        return None
-    centre_cell = navigation.world_to_cell(grid, pose[0], pose[1])
-    if centre_cell is None:
-        return None
-
-    span = max(1, int(math.ceil(ARRIVAL_MAP_RADIUS / meta["resolution"])))
-    for row in range(max(0, centre_cell[0] - span),
-                     min(height, centre_cell[0] + span + 1)):
-        for col in range(max(0, centre_cell[1] - span),
-                         min(width, centre_cell[1] + span + 1)):
-            index = row * width + col
-            value = int(source_data[index])
-            if value not in SENSOR_SOURCE_VALUES:
-                continue
-            cell_xy = navigation.cell_center(grid, row, col)
-            if cell_xy is None:
-                continue
-            robot_distance = math.hypot(cell_xy[0] - pose[0],
-                                        cell_xy[1] - pose[1])
-            if robot_distance > ARRIVAL_MAP_RADIUS:
-                continue
-            toy_distance = math.hypot(cell_xy[0] - target["x"],
-                                      cell_xy[1] - target["y"])
-            if toy_distance > ARRIVAL_MAP_RADIUS:
-                continue
-            return {
-                "value": value,
-                "robot_distance_m": robot_distance,
-                "toy_distance_m": toy_distance,
-                "row": row,
-                "col": col,
-            }
-    return None
+        return False
+    cell = navigation.world_to_cell(grid, snapshot["x"], snapshot["y"])
+    if cell is None:
+        return True
+    value = navigation._value(grid, cell[0], cell[1], meta)
+    return value is not None and value >= navigation.DEFINITE_OCCUPIED
 
 
-def _wait_for_map_arrival(robot, target, since_version):
-    """Poll briefly for a new /map_sources cell beside robot and toy."""
-    version = _grid_version(robot)
-    if version is None:
-        # Fakes without a message counter have no publish delay to wait out.
-        return _sensor_map_arrival(robot, target)
-    deadline = time.monotonic() + MAP_ARRIVAL_TIMEOUT
-    while True:
-        evidence = _sensor_map_arrival(robot, target, since_version)
-        if evidence is not None:
-            return evidence
-        if time.monotonic() >= deadline:
-            return None
-        time.sleep(MAP_POLL_INTERVAL)
+def _frontier_snapshot(robot):
+    """Return the saved frontier, choosing one new /map snapshot when needed."""
+    snapshot = _TOOL_STATE["frontier"]
+    if snapshot is not None and not _frontier_is_stale(robot, snapshot):
+        return snapshot, False
 
-
-def _arrival_text(evidence) -> str:
-    """Describe the /map_sources provenance cell that confirmed arrival.
-
-    ``evidence['value']`` is the source label (75 depth, 85 agreement, 100 IR)
-    at the /map-aligned row and column, not an occupancy probability.
-    """
-    sources = {75: "stereo depth", 85: "sensor agreement", 100: "IR"}
-    source = sources.get(evidence["value"], "sensor")
-    return (
-        "fresh /map_sources %s cell (source value %d at row %d, col %d), "
-        "%.2f m from the robot and %.2f m from the recorded toy"
-        % (source, evidence["value"], evidence["row"], evidence["col"],
-           evidence["robot_distance_m"], evidence["toy_distance_m"])
+    grid = robot.grid() if hasattr(robot, "grid") else None
+    if grid is None:
+        return None, False
+    target = navigation.nearest_frontier(
+        grid, robot.pose(), min_distance=FRONTIER_MIN_DISTANCE
     )
+    if target is None:
+        return None, False
+    snapshot = {
+        "x": target["goal"][0],
+        "y": target["goal"][1],
+        "row": target["row"],
+        "col": target["col"],
+        "grid_version": _grid_version(robot),
+    }
+    _TOOL_STATE["frontier"] = snapshot
+    _TOOL_STATE["explorations"] += 1
+    return snapshot, True
 
 
 @tool
 def find_nearest_frontier() -> str:
-    """Report the nearest reachable /map frontier without moving the robot.
+    """Report one fixed /map frontier target without moving the robot.
 
-    The nearest footprint-safe boundary between known/traversable space (0..99)
-    and unknown space is reported with its bearing and a suggested sequence of
-    motion primitives.
-    No motor command is issued: use turn_left, turn_right, and forward to reach
-    the frontier, then call scan(target) again with the same target.
+    The first call records a specific footprint-safe boundary point from the
+    current /map snapshot. Later calls keep returning that same world point even
+    if the live map or its nearest frontier changes, so the robot continues to
+    the frontier it started toward. A new target is chosen only after the robot
+    reaches the saved point or the point becomes definitely occupied. No motor
+    command is issued: use turn_left, turn_right, and forward to reach the
+    frontier, then call check_for_toy(target) again.
     """
     robot, error = _ready_or_error()
     if error is not None:
         return error
-    planning_grid = _planning_grid(robot)
-    if planning_grid is None:
-        return (
-            "No /map occupancy grid was available, so no frontier could be "
-            "found. The robot did not move."
-        )
-    plan = navigation.plan_to_frontier(
-        planning_grid, robot.pose(), min_distance=FRONTIER_MIN_DISTANCE
-    )
-    if plan is None:
-        return (
-            "No reachable frontier was available on /map. The robot did not "
-            "move."
-        )
-    _SCAN_STATE["explorations"] += 1
+    pose = robot.pose()
+    if pose is None:
+        return "The fused estimate is unavailable, so no frontier was chosen."
 
-    x, y = plan["goal"]
-    distance, bearing = distance_and_bearing(robot.pose(), x, y)
+    snapshot, fresh = _frontier_snapshot(robot)
+    if snapshot is None:
+        if (robot.grid() if hasattr(robot, "grid") else None) is None:
+            return (
+                "No /map occupancy grid was available, so no frontier could "
+                "be found. The robot did not move."
+            )
+        return (
+            "No frontier was available on /map. The robot did not move."
+        )
+
+    distance, bearing = distance_and_bearing(
+        pose, snapshot["x"], snapshot["y"]
+    )
     side = "left" if bearing >= 0.0 else "right"
-    cursor = robot.pose()
-    commands = []
-    for point_x, point_y in plan["points"]:
-        leg_distance, leg_bearing = distance_and_bearing(
-            cursor, point_x, point_y
-        )
-        commands.extend(_leg_commands(leg_distance, leg_bearing))
-        cursor = (
-            point_x, point_y, wrap_angle(cursor[2] + leg_bearing)
-        )
-    return (
-        "Nearest frontier at (%.2f, %.2f): %.2f m away, %.1f deg %s of the "
-        "current heading. %d footprint-safe waypoint(s) from %s. Suggested "
-        "primitives: %s. The robot did not move; use turn_left, turn_right, "
-        "and forward to get there, then scan(target) again."
-        % (x, y, distance, abs(math.degrees(bearing)), side,
-           len(plan["points"]), _fmt(robot.pose()), _command_text(commands))
-    )
-
-
-def _execute_route(robot, points, target, since_version):
-    """Drive waypoints with primitives; return map evidence of arrival."""
-    steps = []
-    evidence = None
-    for point_x, point_y in points:
-        distance, bearing = distance_and_bearing(
-            robot.pose(), point_x, point_y
-        )
-        for name, amount in _leg_commands(distance, bearing):
-            if name == "forward":
-                text = _drive_step(
-                    robot, "forward", "%.3f" % amount, approved=True
-                )
-            else:
-                text = _turn_step(
-                    robot, name, "%.2f" % amount, approved=True
-                )
-            steps.append(text)
-            if name == "forward":
-                evidence = _wait_for_map_arrival(robot, target, since_version)
-                if evidence is not None:
-                    break
-        if evidence is not None:
-            break
-    robot.mover.stop()
-    return evidence, steps
-
-
-@tool
-def drive_to_toy() -> str:
-    """Drive toward the toy from the last scan using the motion primitives.
-
-    A footprint-safe route is planned from the recorded toy position, then
-    executed with the same forward and turn primitives the agent calls
-    directly. Arrival is confirmed from the occupancy mapper's /map_sources
-    provenance layer: a fresh IR (100), stereo-depth (75), or sensor-agreement
-    (85) source cell aligned with /map must appear beside both the robot and the
-    recorded toy. /map itself holds occupancy probabilities, so its 75/85 cells
-    are traversable risks, not arrival evidence. The Pico's IR forward veto
-    still protects the motors, but it is no longer the arrival signal.
-    """
-    robot, error = _ready_or_error()
-    if error is not None:
-        return error
-    closest = _closest_toy(robot)
-    if closest is None:
-        return "No toy was recorded by scan(target); the robot did not move."
-    _distance, _bearing, target = closest
-
-    existing = _sensor_map_arrival(robot, target)
-    if existing is not None:
-        return (
-            "The map already shows %s, so arrival at %s is confirmed. The "
-            "robot did not move." % (_arrival_text(existing), target["label"])
-        )
-    if robot.mover.obstacle_ahead():
-        return (
-            "The IR safety rule is active, but /map has no IR/depth cell beside "
-            "both the robot and %s, so arrival is not confirmed. The robot did "
-            "not move; use turn_left, turn_right, or reverse to escape before "
-            "approaching the toy." % target["label"]
-        )
-    if not _approved(
-        "Drive toward %s using forward and turn primitives" % target["label"]
-    ):
-        return "The human declined. The robot did not move."
-
-    planning_grid = _planning_grid(robot)
-    if planning_grid is None:
-        return (
-            "No /map occupancy grid was available, so the robot did not drive "
-            "toward %s." % target["label"]
-        )
-    plan = navigation.plan_near_goal(
-        planning_grid, robot.pose(), target["x"], target["y"],
-        stop_distance=TOY_STOP_DISTANCE,
-    )
-    if plan is None:
-        return (
-            "No footprint-safe route to %s was available on /map, so the "
-            "robot did not move." % target["label"]
-        )
-    if not plan["points"]:
-        return (
-            "Already within %.2f m of %s, so no primitive move was needed. "
-            "/map has no IR/depth cell beside both the robot and the toy, so "
-            "arrival is not confirmed. Call forward('0.1') until one appears"
-            % (TOY_STOP_DISTANCE, target["label"])
-        )
-
-    start = robot.pose()
-    since_version = _grid_version(robot)
-    evidence, steps = _execute_route(
-        robot, plan["points"], target, since_version
-    )
-    if evidence is not None:
-        summary = (
-            "Drove toward %s with %d primitive move(s). Arrival at the toy is "
-            "confirmed by %s"
-            % (target["label"], len(steps), _arrival_text(evidence))
+    commands = _leg_commands(distance, bearing)
+    if fresh:
+        lead = (
+            "Nearest frontier at (%.2f, %.2f): %.2f m away, %.1f deg %s of "
+            "the current heading. Recorded this target from the /map snapshot "
+            "now; later map changes will not move it."
+            % (snapshot["x"], snapshot["y"], distance,
+               abs(math.degrees(bearing)), side)
         )
     else:
-        summary = (
-            "Drove toward %s with %d primitive move(s) to the planned approach "
-            "point; /map showed no fresh IR/depth cell beside both the robot "
-            "and the toy, so arrival is not confirmed. Call forward('0.1') "
-            "until one appears" % (target["label"], len(steps))
+        lead = (
+            "Continuing to the saved frontier snapshot at (%.2f, %.2f): "
+            "%.2f m away, %.1f deg %s of the current heading. The target stays "
+            "fixed even if the live frontier changes."
+            % (snapshot["x"], snapshot["y"], distance,
+               abs(math.degrees(bearing)), side)
         )
-    return _report(robot, start, summary, ir_notice=evidence is None)
+    return (
+        "%s Suggested primitives: %s. The robot did not move; use turn_left, "
+        "turn_right, and forward to get there, then check_for_toy(target) "
+        "again."
+        % (lead, _command_text(commands))
+    )
 
 
 @tool
-def scan(target: str = "") -> str:
-    """Search for the named toy and report where it is; do not approach it.
+def check_for_toy(target: str = "") -> str:
+    """Check the current view for the named toy without moving the robot.
 
-    The robot spins 360 degrees in eight 45-degree stops and takes a fresh
-    stereo pair at every stop. Each capture records where the named toy is and
-    where vision reports obstacles might be; both stay internal to the tool.
-    The obstacles feed footprint-aware routes later. Call drive_to_toy() to
-    approach a found toy with the motion primitives, or find_nearest_frontier()
-    when no toy is found, then scan() again from the new pose.
+    This is information only: it asks vision once from the robot's current
+    heading and reports whether the toy is visible, with its distance and
+    bearing relative to the robot. It does not turn, drive, or aim. Use
+    turn_left or turn_right to look in another direction, drive with forward,
+    and call check_for_toy(target) again to refresh the relative position.
 
     target: the specific toy description from the user's prompt, for example
     'green ball'. A comma-separated list is allowed. When omitted, the
@@ -672,62 +397,39 @@ def scan(target: str = "") -> str:
     robot, error = _ready_or_error()
     if error is not None:
         return error
-    if not _approved(
-        "Spin 360 degrees with %d stereo-pair checks for '%s'"
-        % (SCAN_STOPS, toy)
-    ):
-        return "The human declined. The robot did not move."
-
-    _SCAN_STATE.update({
-        "target": toy, "toys": [], "obstacles": [], "stop_count": 0,
-    })
-    start = robot.pose()
-    seen_at, captures, turns, reason = _sweep_once(robot, toy)
-
-    if reason:
-        action_text = "Search only: the scan stopped early, so no approach was suggested."
-    elif _SCAN_STATE["toys"]:
-        closest = _closest_toy(robot)
-        if closest is None:
-            action_text = "The fused estimate stopped updating; no approach was planned."
-        else:
-            _distance, _bearing, found = closest
-            action_text = (
-                "Closest %s is at (%.2f, %.2f), %.2f m away. Call drive_to_toy() "
-                "to approach it with the motion primitives."
-                % (found["label"], found["x"], found["y"], _distance)
-            )
-    else:
-        action_text = (
-            "No toy was found, so the robot did not move. Call "
-            "find_nearest_frontier() to explore, then scan again with the "
-            "same target."
+    pose = robot.pose()
+    result = get_vision().ask(toy)
+    if result is None or result.get("error"):
+        return (
+            "Toy check for '%s' could not complete: vision did not return a "
+            "result. The robot did not move." % toy
         )
 
-    seen_text = ", ".join(str(stop) for stop in seen_at) or "none"
-    toys_text = "; ".join(
-        "%s at (%.2f, %.2f)" % (item["label"], item["x"], item["y"])
-        for item in _SCAN_STATE["toys"]
-    ) or "none"
-    obstacles_text = "; ".join(
-        "%s at (%.2f, %.2f)%s" % (
-            item["label"], item["x"], item["y"],
-            " approx" if item.get("estimated") else "",
+    found = visible_toy(result, toy)
+    if found is None:
+        return (
+            "Toy check for '%s' from the current heading: no toy visible. The "
+            "robot did not move. Turn with turn_left or turn_right and call "
+            "check_for_toy('%s') again, or call find_nearest_frontier() to "
+            "explore." % (toy, toy)
         )
-        for item in _SCAN_STATE["obstacles"]
-    ) or "none"
+
+    distance = found["distance_m"]
+    bearing_deg = found["bearing_deg"]
+    bearing = math.radians(bearing_deg)
+    side = "left" if bearing >= 0.0 else "right"
+    commands = _leg_commands(distance, bearing)
     text = (
-        "360 degree scan for '%s': %d/%d stereo-pair checks, %d 45-degree "
-        "turns. Toy seen at stops %s. Toys recorded: %d (%s). Obstacles noted "
-        "from vision: %d (%s). Frontier queries so far: %d. %s"
-        % (toy, captures, SCAN_STOPS, turns, seen_text,
-           len(_SCAN_STATE["toys"]), toys_text,
-           len(_SCAN_STATE["obstacles"]), obstacles_text,
-           _SCAN_STATE["explorations"], action_text)
+        "Toy check for '%s' from the current heading: visible. Relative to the "
+        "robot, %s is %.2f m away and %.1f deg %s of the current heading. "
+        "Suggested primitives to approach: %s. The robot did not move; call "
+        "check_for_toy('%s') again after turning or moving to refresh."
+        % (toy, found["label"], distance, abs(bearing_deg), side,
+           _command_text(commands), toy)
     )
-    if reason:
-        text += " Scan stopped early: %s." % reason
-    return _report(robot, start, text)
+    if pose is not None:
+        text += " Fused pose now: %s." % _fmt(pose)
+    return text
 
 
 __all__ = [
@@ -735,8 +437,7 @@ __all__ = [
     "reverse",
     "turn_left",
     "turn_right",
-    "scan",
+    "check_for_toy",
     "find_nearest_frontier",
-    "drive_to_toy",
     "close_vision",
 ]

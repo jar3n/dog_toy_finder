@@ -1,17 +1,16 @@
 """ROSA search E2E tests (fake robot + scripted vision).
 
-Stubs the LangChain `tool` decorator so the seven tool functions import without
+Stubs the LangChain `tool` decorator so the six tool functions import without
 the full LangChain/ROSA stack, then drives the real RobotSession, Mover, and
 VisionSession through fake ROS nodes.
 
-  MODE=scan   one toy seen; scan only searches, then drive_to_toy() approaches
-              with primitives and a fresh IR/depth/agreement source on
-              /map_sources confirms arrival
+  MODE=check  one toy seen; check_for_toy only reports its position relative to
+              the robot without moving, then the motion primitives approach it
   MODE=multi  a labelled toy from a comma-separated target list
-  MODE=none   no toy visible; find_nearest_frontier() reports a frontier,
-              the agent drives to it with primitives, then scans again
+  MODE=none   no toy visible; find_nearest_frontier() reports a fixed frontier,
+              the agent drives to it with primitives, then checks again
 
-    MODE=scan ROSA_REQUIRE_APPROVAL=0 python3 tests_e2e/rosa_search.py
+    MODE=check ROSA_REQUIRE_APPROVAL=0 python3 tests_e2e/rosa_search.py
 """
 
 import math
@@ -39,11 +38,11 @@ from rclpy.executors import SingleThreadedExecutor
 
 from fakes import FakeMap, FakeRobot, FakeVision, FakeVisionPerTarget
 
-MODE = os.environ.get("MODE", "scan")
+MODE = os.environ.get("MODE", "check")
 
 
 def hidden(visible=False, bearing=0.0, distance=0.3, label=None):
-    """Build one scripted vision answer for a scan stop."""
+    """Build one scripted vision answer for a toy check."""
     answer = {
         "target_visible": bool(visible),
         "lateral_bearing_deg": float(bearing),
@@ -54,16 +53,14 @@ def hidden(visible=False, bearing=0.0, distance=0.3, label=None):
     return answer
 
 
-if MODE == "scan":
-    ANSWERS = [hidden() for _ in range(8)]
-    ANSWERS[1] = hidden(True, 30.0, 1.0, "green ball")
+if MODE == "check":
+    ANSWERS = [hidden(True, 30.0, 1.0, "green ball")]
     TARGET = "green ball"
 elif MODE == "multi":
-    ANSWERS = [hidden() for _ in range(8)]
-    ANSWERS[2] = hidden(True, -20.0, 1.0, "blue bone")
+    ANSWERS = [hidden(True, -20.0, 1.0, "blue bone")]
     TARGET = "red ball,blue bone"
 elif MODE == "none":
-    ANSWERS = [hidden() for _ in range(8)]
+    ANSWERS = [hidden()]
     TARGET = "red ball"
 else:
     raise SystemExit("unknown MODE %r" % MODE)
@@ -83,7 +80,7 @@ from rosa_agent import tools
 
 rclpy.init()
 # Simulate the toy touching the forward IR sensor on the first forward move.
-robot_driver = FakeRobot(ir_block_on_forward=MODE in ("scan", "multi"))
+robot_driver = FakeRobot(ir_block_on_forward=MODE in ("check", "multi"))
 fake_map = FakeMap()
 if MODE == "multi":
     vision = FakeVisionPerTarget({TARGET: ANSWERS})
@@ -103,17 +100,17 @@ check("robot session ready", session.ready(timeout=8.0))
 check("negative distance rejected", "Invalid forward" in tools.forward("-1"))
 check("oversized turn rejected", "Invalid turn_left" in tools.turn_left("200"))
 
-out = tools.scan(TARGET)
-print("scan %s ->" % MODE, out[:300], flush=True)
-check("eight stereo-pair checks", "8/8 stereo-pair checks" in out)
-check("eight 45-degree turns", "8 45-degree turns" in out)
-check("scripted vision asks", vision.count == 8)
-check("scan did not drive", math.hypot(*session.mover.pose()[:2]) < 0.1)
+out = tools.check_for_toy(TARGET)
+print("check %s ->" % MODE, out[:300], flush=True)
+check("one vision check", vision.count == 1)
+pose = session.mover.pose()
+check("toy check did not turn", abs(pose[2]) < 0.05)
+check("toy check did not drive", math.hypot(pose[0], pose[1]) < 0.1)
 
 if MODE == "none":
-    check("no toys recorded", "Toys recorded: 0" in out)
-    check("scan requested frontier query", "Find_nearest_frontier()" in out
-          or "find_nearest_frontier()" in out)
+    check("no toy visible", "no toy visible" in out)
+    check("toy check requested frontier query",
+          "find_nearest_frontier()" in out)
     frontier_out = tools.find_nearest_frontier()
     print("find_nearest_frontier ->", frontier_out[:300], flush=True)
     check("frontier reported", "Nearest frontier at" in frontier_out)
@@ -125,33 +122,41 @@ if MODE == "none":
     check("primitive drove toward frontier",
           math.hypot(*session.mover.pose()[:2]) > 0.1)
 
-    out = tools.scan(TARGET)
-    print("second scan ->", out[:300], flush=True)
-    check("second scan ran", "8/8 stereo-pair checks" in out)
-    check("second scan found no toy", "Toys recorded: 0" in out)
-    check("scripted vision asks", vision.count == 16)
+    again = tools.find_nearest_frontier()
+    print("find_nearest_frontier again ->", again[:300], flush=True)
+    check("frontier target stayed fixed while the robot moved",
+          "Continuing to the saved frontier snapshot" in again)
+
+    out = tools.check_for_toy(TARGET)
+    print("second check ->", out[:300], flush=True)
+    check("second check ran", "no toy visible" in out)
+    check("scripted vision asks", vision.count == 2)
 else:
-    check("toy seen during scan",
-          "Toy seen at stops %d" % (2 if MODE == "scan" else 3) in out)
+    check("toy reported visible", "visible" in out)
     if MODE == "multi":
         check("toy label preserved", "blue bone" in out)
-    check("scan requested toy approach", "Call drive_to_toy()" in out)
-    check("scan did not use extra vision", vision.count == 8)
+    check("check reported relative toy position",
+          "Relative to the robot" in out and "deg" in out)
+    check("check suggested primitive approach",
+          "Suggested primitives to approach" in out)
+    check("toy check used one vision query", vision.count == 1)
 
-    approach = tools.drive_to_toy()
-    print("drive_to_toy ->", approach[:300], flush=True)
-    check("map confirmed arrival",
-          "Arrival at the toy is confirmed by fresh /map" in approach)
-    check("arrival used IR/depth agreement source",
-          "sensor agreement" in approach and "85" in approach)
-    check("arrival did not use the IR veto",
-          "IR safety veto fired" not in approach)
+    facing = 30.0 if MODE == "check" else -20.0
+    if facing >= 0.0:
+        out = tools.turn_left("%.1f" % facing)
+        check("primitive turned toward toy", "Turned left" in out)
+    else:
+        out = tools.turn_right("%.1f" % abs(facing))
+        check("primitive turned toward toy", "Turned right" in out)
+    print("turn primitive ->", out[:200], flush=True)
+    out = tools.forward("0.5")
+    print("forward primitive ->", out[:200], flush=True)
+    check("primitive drove toward toy", "Drove forward" in out)
     check("toy approach moved the robot",
           math.hypot(*session.mover.pose()[:2]) > 0.02)
-    check("toy approach used primitives",
-          "primitive move(s)" in approach and vision.count == 8)
+    check("toy approach used only primitives", vision.count == 1)
 
-print("PASS ROSA seven-tool scenario (%s)" % MODE, flush=True)
+print("PASS ROSA six-tool scenario (%s)" % MODE, flush=True)
 ex.shutdown()
 close_robot()
 close_vision()

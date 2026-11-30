@@ -26,8 +26,9 @@ lives on the parallel ``/map_sources`` grid:
      85  two or more sensors agree (IR, vision, or depth)
     100  IR obstacle
 
-ROSA reads ``/map_sources`` for arrival evidence; the viewer uses it to colour
-obstacle provenance. Sensor trust is hierarchical: IR outranks vision, depth,
+ROSA no longer uses ``/map_sources`` for arrival; it approaches toys with motion
+primitives from the relative position reported by ``check_for_toy``. The viewer uses this
+layer to colour obstacle provenance. Sensor trust is hierarchical: IR outranks vision, depth,
 and toy evidence. An IR-backed cell keeps its label and occupancy until clear IR
 from a genuine revisit revises it or the robot drives through it. A revisit
 requires the robot to come back near where the hit was recorded, at roughly the

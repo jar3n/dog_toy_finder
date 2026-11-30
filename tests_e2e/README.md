@@ -1,10 +1,9 @@
 # End-to-end search workflow tests
 
 These run the deterministic search nodes (`autonomous_search`, `toy_search`)
-and the ROSA `scan` / `find_nearest_frontier()` / `drive_to_toy()` workflow
-(search only, info-only frontier reporting, and a footprint-safe D* Lite toy
-approach driven by motion primitives with arrival confirmed by an IR/depth/
-agreement label on `/map_sources`) against a
+and the ROSA `check_for_toy` / `find_nearest_frontier()` workflow (information
+only toy checks, relative toy reporting, fixed-snapshot frontier reporting, and
+exploration through the motion primitives) against a
 **fake robot**, **fake `/map` and `/map_sources`**,
 and **scripted fake vision**, so no hardware, cameras, or vision pipeline are
 needed. The fake robot integrates `/cmd_vel_auto` (the Mover input) into
@@ -25,7 +24,7 @@ Or one scenario at a time:
 ```
 
 The full suite takes several minutes. The ROSA scenarios use one or two
-eight-stop 360-degree scans; the no-toy case calls `find_nearest_frontier()`
+information-only toy checks; the no-toy case calls `find_nearest_frontier()`
 between them, so they are much shorter than the multi-loop deterministic
 searches.
 
@@ -49,13 +48,13 @@ docker run --rm --network host -v .:/workspace \
 | `notfound` | Toy never appears: full 4-side coverage, `found=False` |
 | `findall` | Two distinct toys found; keeps sweeping (no early exit); exactly two CSV found rows |
 | `multitarget` | `target="red ball,blue bone"`: only the visible kind is found, labelled correctly |
-| `rosa_scan` | ROSA `scan("green ball")` takes eight stereo-pair stops without driving; `drive_to_toy()` approaches with primitives and a fresh IR/depth/agreement source on `/map_sources` confirms arrival |
-| `rosa_multi` | ROSA `scan("red ball,blue bone")` keeps the visible toy's label, then `drive_to_toy()` approaches it with primitives |
-| `rosa_none` | Nothing visible in `scan()`; `find_nearest_frontier()` reports a `/map` frontier without moving, a primitive drives there, then a second scan still finds nothing |
+| `rosa_check` | ROSA `check_for_toy("green ball")` makes one vision query without turning or driving and reports the toy's distance and bearing relative to the robot; motion primitives then approach it |
+| `rosa_multi` | ROSA `check_for_toy("red ball,blue bone")` keeps the visible toy's label and reports its relative position; motion primitives then approach it |
+| `rosa_none` | Nothing visible in `check_for_toy()`; `find_nearest_frontier()` records a fixed `/map` frontier target without moving, a primitive drives there, the target stays fixed across a second query, then a second check still finds nothing |
 
 Each scenario prints `PASS`/`FAIL` per check and exits non-zero on failure.
 Deterministic-search CSV artifacts land in the container's
-`/tmp/search_e2e_<scenario>.csv`; the ROSA scan scenarios keep all toy
+`/tmp/search_e2e_<scenario>.csv`; the ROSA check scenarios keep all toy
 state in memory and write no CSV (gone with the container).
 
 How to add a scenario: copy an entry in `search_workflows.py`'s `SCENARIOS`

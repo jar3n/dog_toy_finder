@@ -17,7 +17,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TESTS=("$@")
 if [ ${#TESTS[@]} -eq 0 ]; then
     TESTS=(note_found homing distance notfound findall multitarget
-           rosa_scan rosa_multi rosa_none)
+           rosa_check rosa_multi rosa_none)
 fi
 
 run_one() {
@@ -35,7 +35,7 @@ run_one() {
                 bash -lc "source /opt/ros/humble/setup.bash;
                           source install/setup.bash;
                           SCENARIO=$name timeout 300 python3 -u /workspace/tests_e2e/search_workflows.py" ;;
-        rosa_scan|rosa_multi|rosa_none)
+        rosa_check|rosa_multi|rosa_none)
             local mode="${name#rosa_}"
             docker run --rm --network host -v "$REPO_ROOT":/workspace \
                 -w /workspace/software/ros2_ws docker-ros2:latest \

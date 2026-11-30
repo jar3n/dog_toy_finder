@@ -28,9 +28,8 @@ class FakeRobot(Node):
     """Integrates /cmd_vel_auto into /odometry/filtered.
 
     By default IR stays clear. With ``ir_block_on_forward`` the sensor latches
-    blocked on the first forward command, which drives the fake map publishers
-    to emit a definite occupied cell and the `/map_sources` agreement label the
-    ROSA toy-approach tool uses for arrival.
+    blocked on the first forward command, which exercises the IR safety notice
+    while the primitive still moves the fake robot.
     """
 
     def __init__(self, node_name="fake_robot", ir_block_on_forward=False):
@@ -78,8 +77,8 @@ class FakeMap(Node):
     """Publishes a certain-free corridor plus IR/depth obstacle cells.
 
     ``/map`` now carries occupancy probability, so the obstacle cell is 100.
-    The provenance goes on ``/map_sources`` as 85 (multi-sensor agreement),
-    which is what ROSA uses as arrival evidence.
+    The provenance goes on ``/map_sources`` as 85 (multi-sensor agreement) for
+    the viewer's overlay.
     """
 
     RESOLUTION = 0.05

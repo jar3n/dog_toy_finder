@@ -2,7 +2,7 @@
 
 This guide covers flashing every firmware, bringing up the ROS 2 stack, and
 running a complete evaluation of the robot finding a given pet toy. Both the
-LLM (ROSA) planner and the autonomous planner are exercised and compared
+LLM (ROSA) agent and the autonomous planner are exercised and compared
 using the shared CSV/evaluation tools.
 
 ## 1. Prerequisites
@@ -293,40 +293,33 @@ own values for a different run. Run them from the repo root:
 cd /workspace
 ```
 
-### 5.1 LLM (ROSA) planner
+### 5.1 LLM (ROSA) agent
 
-ROSA has exactly seven tools: `forward`, `reverse`, `turn_left`, `turn_right`,
-`scan`, `find_nearest_frontier`, and `drive_to_toy`. The four primitive tools are
-the only way the robot drives. For a find task the model extracts the named toy
-from the prompt and calls `scan(target)`, which spins the robot 360 degrees in
-eight 45-degree stops and takes a fresh stereo pair at each stop. Every capture
-records the toy's position and notes any object vision reports blocking the
-centre of the path. Obstacle positions are approximate because the vision
-answer names the blocker but does not measure its own range; ROSA places it a
-conservative 0.8 m ahead at capture time and merges it into the planning map. If
-it finds a toy, `scan` only reports the position; the model calls
-`drive_to_toy()` to follow an obstacle-free route toward it using the motion
-primitives. Arrival is confirmed when the mapper publishes a fresh IR,
-stereo-depth, or multi-sensor obstacle source on `/map_sources` (100, 75, or 85)
-beside both the robot and the recorded toy; toy, vision-only, and vision-free
-sources (60, 70, 65) do not count. `/map` itself now carries occupancy
-probability, not source labels. The Pico IR forward veto still protects the
-motors but is not the arrival signal. If no match is visible, the model calls
-`find_nearest_frontier()` to report a safe frontier near known-free and unknown
-cells on the mapping node's `/map`, drives there with primitives, then calls
-`scan(target)` again.
-Routes inflate definite obstacles (occupancy 100) by the robot footprint (0.16 m
-wide, 0.18 m long by default, plus 0.03 m margin). Unknown cells and cells with
-probabilistic free evidence (occupancy 1..99) stay traversable but expensive:
-cost rises with occupancy probability, so D* Lite prefers high-confidence free
-space while still allowing exploration into less certain areas. The Pico IR
-reflex remains the final collision layer for obstacles the map does not yet
-describe.
-Vision processing, frontier finding, clearance-aware primitive commands, and
-hidden toy/obstacle state are handled behind those tools; there are no separate sensor, map,
-navigation, or failsafe tools. The vision node must be running first (see
-section 4), otherwise each stereo-pair check times out. Frontier finding
-requires the mapping node from section 8; without `/map`,
+ROSA has exactly six tools: `forward`, `reverse`, `turn_left`, `turn_right`,
+`check_for_toy`, and `find_nearest_frontier`. The four primitive tools are the
+only way the robot drives. For a find task the model extracts the named toy from
+the prompt and calls `check_for_toy(target)`, which asks vision once from the
+current heading without turning or driving. The result reports whether the toy
+is visible and its distance and bearing relative to the robot's current heading.
+If it finds a toy, ROSA uses `turn_left`/`turn_right` to face the reported
+bearing, drives with `forward`, and calls `check_for_toy(target)` again to
+refresh the relative position. If nothing is visible, it turns in place with the
+primitives and checks again. There is no separate approach or path-planning
+tool. If the toy still does not appear, the model calls
+`find_nearest_frontier()` to record one specific safe frontier near
+known-free and unknown cells on the mapping node's `/map`, drives there with
+primitives, then calls `check_for_toy(target)` again.
+The first frontier call takes a snapshot of `/map` and stores one boundary
+point. Later calls return that same world point even when the live map or its
+nearest frontier changes, so the robot always has a target to reach; a new
+snapshot is selected only after the robot arrives or the point becomes
+definitely occupied. The Pico IR reflex remains the final collision layer for
+obstacles the map does not yet describe.
+Vision processing, frontier snapshot selection, relative toy reporting, and
+hidden toy/frontier state are handled behind those tools; there are no separate
+sensor, map, navigation, or failsafe tools. The vision node must be running
+first (see section 4), otherwise each toy check times out. Frontier
+finding requires the mapping node from section 8; without `/map`,
 `find_nearest_frontier()` reports that it cannot find a frontier.
 
 ```bash
@@ -343,13 +336,14 @@ python3 -m rosa_agent --output-csv "/workspace/data/planning/plan1/planning_tria
 ```
 
 In the interactive session, ask for a find task ("Go find the green ball toy");
-the agent calls `scan("green ball")` and then `drive_to_toy()`, which reports
-whether `/map_sources` confirmed arrival from a fresh IR/depth/agreement source.
-If the scan finds nothing, the agent
-calls `find_nearest_frontier()`, drives there with motion primitives, and calls
-`scan("green ball")` again. Each move has its own approval; the whole toy
-approach is approved once. Ctrl-C stops it. The prompt tells the model to stop
-when `find_nearest_frontier()` reports no frontier or no `/map`.
+the agent calls `check_for_toy("green ball")`, receives the toy's distance and
+bearing relative to the robot, and approaches it with `turn_left`/`turn_right`
+and `forward`, checking again to refresh the relative position. If the check
+finds nothing, the agent calls `find_nearest_frontier()`, drives to the fixed
+target it reports, and calls `check_for_toy("green ball")` again. The saved
+frontier point does not move when the live frontier changes. Each move has its
+own approval. Ctrl-C stops it. The prompt tells the model to stop when
+`find_nearest_frontier()` reports no frontier or no `/map`.
 
 For repeatable runs use the autonomous node (5.2). The toy-search harness
 (5.3) runs the same search loop through the experiments launch file, and the
@@ -581,7 +575,7 @@ for `stereo-net` rows.
 The autonomous and toy-search nodes are one-shot: each launch runs one search
 and exits. The search stops by itself when the target is found (visible and within
 `found_distance`), printing `found: True` and writing
-its CSV. The ROSA planner (section 5.1) is interactive instead — the operator
+its CSV. The ROSA agent (section 5.1) is interactive instead — the operator
 drives and stops it.
 
 To run the test again from the same starting spot:
@@ -637,10 +631,12 @@ map is restored on startup. **When moving the robot to a new environment,
 launch with `reset_map:=true`** (or set `RESET_MAP=true` in
 `scripts/full_system_eval.conf` before `launch_all.sh`); that deletes the saved
 snapshot and writes a new empty one so no stale map leaks into the new run.
-ROSA's `find_nearest_frontier()` reads `/map` to report the free-to-unknown
-boundary and can start from an empty map; `drive_to_toy()` reads it to plan
-routes around known obstacles that prefer mapped open space and can cross
-unmapped cells. Start the browser viewer:
+ROSA's `find_nearest_frontier()` reads `/map` to record one fixed
+free-to-unknown boundary target and can start from an empty map; later calls
+keep returning that same world point through map changes until the robot
+reaches it. ROSA approaches toys with the motion primitives using the relative
+distance and bearing from `check_for_toy`, not a planner. Start the browser
+viewer:
 
 ```bash
 ros2 run dog_toy_finder_mapping map_webserver
@@ -751,7 +747,7 @@ needed) live in `tests_e2e/`:
 ```bash
 ./scripts/run_e2e_tests.sh                 # everything (several minutes)
 ./scripts/run_e2e_tests.sh note_found homing # two deterministic scenarios
-./scripts/run_e2e_tests.sh rosa_scan rosa_none # scan/frontier scenarios
+./scripts/run_e2e_tests.sh rosa_check rosa_none # toy-check/frontier scenarios
 ```
 
 ## Notes

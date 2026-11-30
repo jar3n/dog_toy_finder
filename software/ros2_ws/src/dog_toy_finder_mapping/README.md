@@ -64,8 +64,8 @@ with exactly the same length and row-major order as `/map`:
 Obstacle provenance overrides vision-free labels, and the toy label wins over
 other vision labels. IR obstacle cells (`100`) have final priority: vision,
 depth, and toy evidence never overwrites a cell where the IR sensor detected an
-obstacle. These labels are the arrival evidence used by ROSA and the provenance
-overlay in the viewer; `/map` itself only carries occupancy probability.
+obstacle. The viewer uses these labels as its provenance overlay; `/map` itself
+only carries occupancy probability, and ROSA does not read `/map_sources`.
 
 Vision contributes only while a result is fresh: a `/vision/result` with a
 non-`none` `obstacle_ahead` marks a 5x5 cell block at `vision_obstacle_range`
@@ -171,12 +171,15 @@ helper, set `RESET_MAP=true` (or edit `scripts/full_system_eval.conf`) before
 running `./scripts/launch_all.sh`.
 
 ROSA's `find_nearest_frontier()` tool reads `/map`: free cells (certain and
-probable) next to unknown cells are frontiers for exploration. `drive_to_toy()`
-also reads it so occupied cells are avoided when it plans an approach route,
-and reads `/map_sources` for arrival evidence: fresh IR (`100`), depth (`75`),
-or multi-sensor (`85`) labels near both the robot and the toy. The map is an
-exploration aid, not the sole collision sensor; the Pico IR reflex still vetoes
-forward commands in an emergency while turns and reverse pass through.
+probable) next to unknown cells are frontiers for exploration. It records one
+target from the current snapshot and keeps reporting that same world point
+through later map changes until the robot reaches it. ROSA approaches a scanned
+toy only with the four motion primitives, guided by the relative distance and
+bearing that `check_for_toy` reports; it no longer uses `/map_sources` for
+arrival. The
+map is an exploration aid, not the sole collision sensor; the Pico IR reflex
+still vetoes forward commands in an emergency while turns and reverse pass
+through.
 
 `/detected_toys` is a separate `geometry_msgs/PoseArray` layer. When a vision
 pipeline answer has `target_visible: true`, the mapper uses its numeric

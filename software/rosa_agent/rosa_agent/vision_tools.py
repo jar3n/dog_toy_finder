@@ -1,10 +1,10 @@
-"""Internal vision-result helpers used by ROSA's scan tool.
+"""Internal vision-result helpers used by ROSA's check_for_toy tool.
 
-The agent no longer calls vision tools directly. ``scan()`` asks the vision
-node for a fresh stereo pair at each stop and uses these helpers to interpret
-the result. Toy and obstacle positions are kept in hidden tool state and
-summarized by ``scan()``; obstacles also feed the movement logic. Neither is
-exposed as a separate ROSA tool.
+The agent no longer calls vision tools directly. ``check_for_toy()`` asks the
+vision node for one fresh stereo pair from the current heading and uses these
+helpers to interpret the result. Toy and obstacle positions are kept relative to
+the robot; obstacles also feed the movement logic. Neither is exposed as a
+separate ROSA tool.
 """
 
 import math

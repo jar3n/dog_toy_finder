@@ -4,8 +4,8 @@ This module has no ROS imports so the update and storage behaviour can be
 tested without a running graph. ``/map`` carries a full occupancy probability:
 ``-1`` unknown, ``0`` certain free, ``1..99`` probable free (occupancy
 probability in percent), and ``100`` definite occupied. A parallel source grid
-is published on ``/map_sources`` so ROSA and the viewer can tell which sensor
-produced each occupied cell.
+is published on ``/map_sources`` so the viewer can show which sensor produced
+each occupied cell.
 
 State is kept per evidence type:
 

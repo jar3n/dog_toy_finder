@@ -3,15 +3,16 @@
 This guide covers live comparison of planning models through ROSA. The same
 prompt is sent to every model, and one row per model is appended to the shared
 planning CSV. ROSA exposes only `forward`, `reverse`, `turn_left`, `turn_right`,
-`scan`, `find_nearest_frontier`, and `drive_to_toy`; ground-truth actions should
-use those names. `scan` only searches: if it finds a toy, the model should call
-`drive_to_toy()`, which navigates around mapped obstacles on a footprint-safe
-route that prefers high-confidence free space, executes it with motion
-primitives, and treats a fresh IR/depth/agreement cell on `/map_sources` as
-arrival confirmation. `/map` carries occupancy probability, not source labels.
-If no toy is visible, the
-model should call `find_nearest_frontier()`, drive there with primitives, and
-then scan again.
+`check_for_toy`, and `find_nearest_frontier`; ground-truth actions should use
+those names. `check_for_toy` is information only: it asks vision once from the
+current heading and reports the toy's distance and bearing relative to the robot
+without moving. The model should approach with `turn_left`/`turn_right` and
+`forward`, then check again to refresh the relative position. There is no
+separate approach tool and no path planner in ROSA. If no toy is visible, the
+model should turn in place and check again; if it still sees nothing, it should
+call `find_nearest_frontier()`, drive to the fixed target it reports, and then
+check again. The frontier target is recorded from one `/map` snapshot and stays
+fixed through later map changes until the robot reaches it.
 Vision-pipeline comparison is separate; see the
 [vision comparison guide](vision_comparison_guide.md).
 
@@ -131,12 +132,12 @@ For several prompts or model-specific expectations, use the structured form:
 ```json
 {
   "default": {
-    "expected_action": "scan",
+    "expected_action": "check_for_toy",
     "expected_args": "red ball"
   },
   "models": {
     "mistral": {
-      "expected_action": "scan"
+      "expected_action": "check_for_toy"
     }
   },
   "prompts": [
