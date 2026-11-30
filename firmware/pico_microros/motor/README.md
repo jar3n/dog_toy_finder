@@ -159,24 +159,20 @@ dropping STBY, so re-enabling never resumes the previous speed.
 - `cmd_vel.c` brakes both motors when no `/cmd_vel` message arrives for
   `CMD_VEL_TIMEOUT_MS` (default 500 ms), so a stalled computer or Wi-Fi link
   cannot leave the robot driving.
-- The IR reflex brakes on the Pico itself when an obstacle is within the
-  sensor's range, independent of the network. It blocks forward commands.
-  Reverse is only allowed in small steps: one step drives back at
-  `CMD_VEL_IR_REFLEX_REVERSE_SPEED_M_S` for
-  `CMD_VEL_IR_REFLEX_REVERSE_STEP_MS`, then the reflex brakes and pauses for
-  `CMD_VEL_IR_REFLEX_REVERSE_PAUSE_MS`. A turn-in-place command is allowed
-  during that pause, so the robot can back away a little and pivot around.
-  There is no unrestricted reverse. Configure it with `CMD_VEL_IR_REFLEX`,
-  `CMD_VEL_IR_REFLEX_REVERSE_STEPS`,
-  `CMD_VEL_IR_REFLEX_REVERSE_SPEED_M_S`,
-  `CMD_VEL_IR_REFLEX_REVERSE_STEP_MS`, and
-  `CMD_VEL_IR_REFLEX_REVERSE_PAUSE_MS` in `../config/cmd_vel_config.h`.
+- The IR reflex filters `/cmd_vel` on the Pico itself when an obstacle is
+  within the sensor's range, independent of the network. Because the sensor
+  faces forward, it only replaces a positive linear command with zero. It
+  never creates a motor command: turns and reverse pass through unchanged, so
+  the robot only acts on commands that came from ROS. Configure it with
+  `CMD_VEL_IR_REFLEX` in `../config/cmd_vel_config.h`. The Pico implements no
+  recovery policy; ROSA escapes with its `turn_left`, `turn_right`, and
+  `reverse` tools.
 - The failsafe reports to ROS twice: the Pico mirrors the reflex engage/clear
   messages and the watchdog stop to `/pico/log`
   (`ros2 topic echo /pico/log`), and it keeps publishing the sensor state on
-  `/ir_obstacle/detected`, which `Mover` subscribes to. Forward moves and
-  turns abort on that signal and set `failsafe_hit()`, so planners and ROSA
-  know the Pico stopped the robot instead of waiting for the move deadline.
+  `/ir_obstacle/detected`, which `Mover` subscribes to. Forward moves abort on
+  that signal and set `failsafe_hit()`, so planners and ROSA know the robot was
+  stopped instead of waiting for the move deadline.
 - Verify the actual motor supply voltage, motor lead polarity, and wheel
   geometry before running the robot on the floor.
 

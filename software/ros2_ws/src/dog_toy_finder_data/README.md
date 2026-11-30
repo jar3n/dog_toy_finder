@@ -111,12 +111,13 @@ repeatable comparisons.
 ### Planning trials
 
 `rosa_agent` appends one row per prompt and model, including the reply, the
-wall-clock time, and the tools the model called. Its six tools are `forward`,
-`reverse`, `turn_left`, `turn_right`, `scan`, and `go_to_frontier`; a scan
-navigates around mapped obstacles toward a found toy on a footprint-safe route
-that prefers open space, aims at it, and reports a post-move vision heading
-check. If no toy is visible, the model can call `go_to_frontier()` and scan
-again. Comparison
+wall-clock time, and the tools the model called. Its seven tools are `forward`,
+`reverse`, `turn_left`, `turn_right`, `scan`, `find_nearest_frontier`, and
+`drive_to_toy`; `scan` only searches. After a find, `drive_to_toy()` plans a
+footprint-safe route that prefers open space, executes it with motion
+primitives, and uses a fresh IR/depth cell in `/map` as the arrival signal. If no toy
+is visible, the model can call `find_nearest_frontier()`, drive there with
+primitives, and scan again. Comparison
 models are loaded and unloaded one at a time so each gets all the available
 VRAM:
 

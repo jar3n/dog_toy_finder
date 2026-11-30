@@ -111,13 +111,34 @@ firmware/scripts/pico_build/build.sh --clean --build-type Release --jobs 4
 
 The builder image already contains CMake, Ninja, the ARM toolchain, and the Pico
 SDK at `/opt/pico-sdk`. Use a nested build directory so the container does not
-reuse host CMake cache paths:
+reuse host CMake cache paths, and run as your host UID/GID so generated files
+stay yours instead of becoming root-owned:
 
 ```bash
-(cd docker && docker compose run --rm -w /workspace microros_builder \
+(cd docker && docker compose run --rm -u "$(id -u):$(id -g)" -w /workspace \
+  microros_builder \
   bash firmware/scripts/pico_build/build.sh --clean \
   --build-dir firmware/pico_microros/build/docker)
 ```
+
+If an earlier build left root-owned artifacts, restore ownership with:
+
+```bash
+docker compose -f docker/docker-compose.yml run --rm --user root \
+  microros_builder chown -R "$(id -u):$(id -g)" /workspace/firmware/pico_microros/build
+```
+
+## Host tests
+
+The IR failsafe decision logic is hardware independent and compiles with the
+host GCC:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s firmware/tests
+```
+
+The wrapper compiles `firmware/tests/test_ir_reflex.c` into a temporary
+directory and runs it, so the test leaves no build artifacts in the tree.
 
 ## Troubleshooting
 

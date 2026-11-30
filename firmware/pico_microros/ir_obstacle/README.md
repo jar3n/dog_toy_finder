@@ -37,26 +37,24 @@ Pins live in `../config/pinout.h`; timing and topic live in
 ## Local reflex stop
 
 The sensor is not only published to ROS 2. `motor/cmd_vel.c` also reads the
-debounced result every control cycle and brakes both motors when it sees an
-obstacle. That reflex runs on the Pico, so it still works if Wi-Fi or the ROS 2
-computer stalls. While the reflex is active, forward commands are blocked.
-Reverse is never unrestricted: it is allowed only in small steps at
-`CMD_VEL_IR_REFLEX_REVERSE_SPEED_M_S` for
-`CMD_VEL_IR_REFLEX_REVERSE_STEP_MS`, followed by a brake and a pause of
-`CMD_VEL_IR_REFLEX_REVERSE_PAUSE_MS`. A turn-in-place command is allowed during
-that pause, so the robot can back away a little and turn around between steps.
-The behaviour is configured in `../config/cmd_vel_config.h`:
+debounced result every control cycle and filters the incoming `/cmd_vel`
+command. Because the sensor faces forward, the only hardware safety rule is to
+replace a positive linear command with zero while an obstacle is detected. The
+reflex runs on the Pico, so forward motion is still blocked if Wi-Fi or the ROS
+2 computer stalls. Angular commands and reverse pass through unchanged: the
+Pico never creates a motor command that ROS did not request.
+
+The Pico implements no recovery policy. ROSA decides how to escape a blocked
+spot with its `turn_left`, `turn_right`, and `reverse` tools.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `CMD_VEL_IR_REFLEX` | 1 | 1 = brake locally on an obstacle, 0 = disable |
-| `CMD_VEL_IR_REFLEX_REVERSE_STEPS` | 1 | 1 = allow stepped reverse, 0 = block all commands while blocked |
-| `CMD_VEL_IR_REFLEX_REVERSE_SPEED_M_S` | 0.10 | capped reverse speed during a step (m/s) |
-| `CMD_VEL_IR_REFLEX_REVERSE_STEP_MS` | 400 | how long one reverse step drives (ms) |
-| `CMD_VEL_IR_REFLEX_REVERSE_PAUSE_MS` | 300 | brake pause between steps (ms); turning is allowed here |
+| `CMD_VEL_IR_REFLEX` | 1 | 1 = veto forward commands on an obstacle, 0 = ignore the sensor |
 
-The reflex logs one message when it engages and one when the path clears, so a
-steady obstacle does not flood the log.
+The filter lives in `../motor/ir_reflex.c` and is testable on a host with
+`python3 -m unittest discover -s firmware/tests` from the repository root. It
+logs transitions when it engages and clears, so a steady obstacle does not
+flood the log.
 
 ## micro-ROS note
 

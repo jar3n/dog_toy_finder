@@ -83,11 +83,13 @@ default is `false`, so ordinary restarts keep the map. With the full-system
 helper, set `RESET_MAP=true` (or edit `scripts/full_system_eval.conf`) before
 running `./scripts/launch_all.sh`.
 
-ROSA's `go_to_frontier()` tool reads `/map`: free cells next to unknown cells
-are frontiers for exploration. `scan()` also reads it so positive occupancy
-cells are avoided when it plans an approach route. The map is an exploration
-aid, not the sole collision sensor; the Pico IR reflex still brakes and aborts
-motion in an emergency.
+ROSA's `find_nearest_frontier()` tool reads `/map`: free cells next to unknown
+cells are frontiers for exploration. `drive_to_toy()` also reads it so positive
+occupancy cells are avoided when it plans an approach route. `drive_to_toy()`
+also uses fresh IR (100), depth (75), or multi-sensor (85) cells near both the
+robot and the toy as its arrival signal. The map is an exploration aid, not the
+sole collision sensor; the Pico IR reflex still vetoes forward commands in an
+emergency while turns and reverse pass through.
 
 `/detected_toys` is a separate `geometry_msgs/PoseArray` layer. When a vision
 pipeline answer has `target_visible: true`, the mapper uses its numeric

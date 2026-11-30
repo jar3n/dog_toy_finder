@@ -27,6 +27,8 @@ from .agent import (
     ollama_model_name,
     unload_model,
 )
+import rclpy
+
 from .robot import close_robot, get_robot
 from .vision import close_vision
 
@@ -103,6 +105,8 @@ def run_single(model, output_csv, run_id, ground_truth):
     finally:
         close_robot()
         close_vision()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 def run_compare(models, prompt, output_csv, run_id, ground_truth):
@@ -126,6 +130,8 @@ def run_compare(models, prompt, output_csv, run_id, ground_truth):
                 ground_truth)
     close_robot()
     close_vision()
+    if rclpy.ok():
+        rclpy.shutdown()
 
 
 def main():

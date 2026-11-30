@@ -12,7 +12,7 @@ the model, prompts, and tools can change without touching the control stack.
 | `rosa_agent/prompts.py` | robot persona, capabilities, and safety instructions |
 | `rosa_agent/robot.py` | owns the rclpy node and spins it on a background thread |
 | `rosa_agent/navigation.py` | pure-Python frontier detection, footprint inflation, and incremental D* Lite planning |
-| `rosa_agent/tools.py` | six agent-facing tools: forward, reverse, turn_left, turn_right, scan, go_to_frontier |
+| `rosa_agent/tools.py` | seven agent-facing tools: forward, reverse, turn_left, turn_right, scan, find_nearest_frontier, drive_to_toy |
 | `rosa_agent/trial_log.py` | writes planning comparison rows to the shared trial CSV |
 | `rosa_agent/__main__.py` | interactive command-line loop |
 | `tests/test_agent_tools.py` | pure-Python tool, prompt, and search-behaviour tests |
@@ -37,19 +37,24 @@ green ball toy.” ROSA extracts that description and calls `scan(target)`:
    summarized in the tool result. Obstacle positions are approximate because
    the live answer names the object blocking the centre of the path but does
    not measure that object's own range.
-2. If a toy is found, `scan` merges the recorded obstacle notes into the
-   planning map before D* Lite runs, then plans a route toward a safe stopping
-   point near the toy, follows it with footprint-aware obstacle avoidance and
-   the IR failsafe, aims, and runs a post-move vision heading check.
-3. If nothing is found, the model calls `go_to_frontier()`, which drives to the
-   known-free/unknown boundary and expands the map, then calls `scan(target)`
+2. If a toy is found, `scan` only reports its position. The model calls
+   `drive_to_toy()`, which merges the recorded obstacle notes into the planning
+   map, plans a footprint-safe route with D* Lite, and executes it through the
+   same `forward`/`turn_left`/`turn_right` primitives. Arrival is confirmed from
+   the mapper's `/map`: a fresh IR, stereo-depth, or multi-sensor occupied cell
+   must appear beside both the robot and the recorded toy. The Pico IR forward
+   veto still protects the motors but is not the arrival signal.
+3. If nothing is found, the model calls `find_nearest_frontier()`, which reports
+   the nearest known-free/unknown boundary and suggested primitives without
+   moving. The model drives there with the primitives, then calls `scan(target)`
    again. This works from a map that contains only the robot's current cell.
 
 The mapper builds `/map` from odometry, IR, and vision while this happens. D*
 Lite repairs routes as cells change, so new obstacles and newly discovered free
-space are handled without restarting the search. Only the six tools above are
+space are handled without restarting the search. Only the seven tools above are
 visible to the model; localization, mapping, and path planning stay behind
-them.
+them. The four primitives are the only motion interface; `scan` never drives or
+aims, and `find_nearest_frontier` never moves.
 
 ## Prerequisites
 
@@ -102,15 +107,17 @@ Go find the green ball toy.
 For a find request, ROSA extracts the toy description and calls
 `scan("green ball")` for “Go find the green ball toy.” The `scan` tool spins in
 place 360 degrees in eight 45-degree stops, takes a fresh stereo pair at each
-stop, plans an obstacle-free route toward a match with incremental D* Lite, and
-aims at it. Routes inflate mapped obstacles by the robot footprint plus a small
-margin; unknown cells are traversable but expensive, so the robot can approach a
-toy before the space around it has been mapped. D* Lite prefers known, open
-space and repairs the route as new cells are mapped. It then asks vision for one
-fresh reading to report whether the robot is still heading toward the toy. If
-no match is visible, ROSA calls `go_to_frontier()` to drive to the
-known-free/unknown boundary on `/map` — including from an empty map — then
-scans again. Each tool call has its own approval.
+stop, and reports where the toy is without driving. ROSA then calls
+`drive_to_toy()`, which plans an obstacle-free route toward a match with
+incremental D* Lite and executes it through the motion primitives. Routes
+inflate mapped obstacles by the robot footprint plus a small margin; unknown
+cells are traversable but expensive, so the robot can approach a toy before the
+space around it has been mapped. D* Lite prefers known, open space and repairs
+the route as new cells are mapped. Arrival is confirmed when `/map` shows a
+fresh IR/depth cell beside both the robot and the toy. If no match is visible, ROSA calls `find_nearest_frontier()`
+to report the known-free/unknown boundary on `/map` — including from an empty
+map — drives there with primitives, then scans again. Each move has its own
+approval; the whole toy approach is approved once.
 
 ## Comparing LLMs
 
@@ -180,11 +187,12 @@ python3 -m rosa_agent --model mistral
 | Tool | Arguments | Behavior |
 |---|---|---|
 | `forward` | `meters` | drive straight forward up to 2 m |
-| `reverse` | `meters` | drive straight backward up to 2 m (Pico steps it near obstacles) |
+| `reverse` | `meters` | drive straight backward up to 2 m (passes through even while the IR forward veto is active) |
 | `turn_left` | `degrees` | turn left in place up to 180 deg |
 | `turn_right` | `degrees` | turn right in place up to 180 deg |
-| `scan` | `target` (optional) | search over eight 45-degree stops; navigate around mapped obstacles toward a found toy on footprint-safe, clearance-preferring routes, aim, and run one post-move vision heading check |
-| `go_to_frontier` | none | drive to the nearest reachable footprint-safe `/map` frontier approach point, then stop |
+| `scan` | `target` (optional) | search over eight 45-degree stops; record toy and vision obstacle positions, report where the toy is, and do not drive or aim |
+| `find_nearest_frontier` | none | report the nearest footprint-safe `/map` frontier, its bearing, and suggested primitives without moving |
+| `drive_to_toy` | none | plan a footprint-safe D* Lite route to the scanned toy and execute it with motion primitives; a fresh IR/depth cell in `/map` confirms arrival |
 
 ### Incremental path policy for an unmapped, changing space
 
@@ -200,9 +208,16 @@ toy seen beyond mapped space while still preferring known-free routes.
 Routes are computed with D* Lite, an incremental search that repairs the
 existing path when newly mapped obstacles change cell costs instead of
 restarting from scratch. That suits an environment that is discovered and can
-change while the robot drives. Frontier exploration advances one short step at
-a time to the known-free/unknown boundary. The Pico IR reflex remains the
-last-resort collision layer for obstacles the map does not describe yet.
+change while the robot drives. Frontier finding reports the
+known-free/unknown boundary for the agent to reach with the primitives. The
+Pico IR reflex remains the last-resort collision layer for obstacles the map
+does not describe yet.
+
+Arrival checks read the mapper's sensor layers directly: value 75 is depth-only,
+85 is multi-sensor agreement, and 100 is IR-only. Vision-only toy markers (60)
+and obstacles (70) are map memory from earlier scans and never count as arrival
+evidence. A cell only confirms arrival when it is close to both the robot and
+the recorded toy and was published after the approach began.
 
 These are the only tools registered with ROSA. Toy positions, vision results,
 frontier planning, and obstacle handling stay private to the tools; no pose,
@@ -227,7 +242,7 @@ window follows before autonomous commands resume.
 |---|---|---|
 | `OLLAMA_MODEL` | `llama3.2` | model name passed to Ollama |
 | `OLLAMA_URL` | `http://localhost:11434` | Ollama endpoint; localhost works with host networking |
-| `ROSA_REQUIRE_APPROVAL` | `1` | ask before each tool-initiated move, scan, or frontier drive; `0` disables the prompt |
+| `ROSA_REQUIRE_APPROVAL` | `1` | ask before each move, scan, or toy approach; `0` disables the prompt |
 | `ROSA_ROBOT_WIDTH_M` | `0.16` | robot width in metres used to inflate mapped obstacles |
 | `ROSA_ROBOT_LENGTH_M` | `0.18` | robot length in metres used to inflate mapped obstacles |
 | `ROSA_CLEARANCE_MARGIN_M` | `0.03` | extra clearance beyond the robot footprint, in metres |
@@ -244,16 +259,18 @@ python3 -m unittest discover -s tests
 ## Safety notes
 
 - Approval is on by default because a hallucinated motion could drive the robot
-  into something. One approval covers the whole eight-stop scan plus approach,
-  and a separate approval covers each frontier drive.
+  into something. One approval covers the whole eight-stop scan, one covers the
+  whole `drive_to_toy()` route, and each direct primitive has its own approval.
 - The prompts forbid claiming motion or sensor readings that no tool reported.
-  After a toy approach, `scan` uses a fresh vision answer to say whether the
-  robot is still heading toward the toy; if not, the prompt tells ROSA to scan
-  again to re-aim.
-- Vision processing, stereo-pair capture, frontier planning, footprint-aware
-  clearance planning, waypoint following, post-move heading checks, and toy
-  state are handled behind `scan` and `go_to_frontier()`. The map is an
+  Arrival at the toy is confirmed only when `drive_to_toy()` reports a fresh
+  IR/depth cell from `/map` beside both the robot and the toy; otherwise ROSA
+  keeps approaching with primitives.
+- Vision processing, stereo-pair capture, frontier finding, footprint-aware
+  clearance planning, primitive commands, and toy state are handled behind
+  `scan`, `find_nearest_frontier()`, and `drive_to_toy()`. The map is an
   exploration aid, not the sole collision
-  sensor: the Pico IR reflex still brakes and aborts a move when an obstacle is
-  detected. The deterministic planner remains a separate ROS 2 package, not an
-  agent tool. The arm is not implemented.
+  sensor: the Pico IR reflex blocks forward commands when an obstacle is
+  detected; ROSA escapes with its ordinary `turn_left`, `turn_right`, and
+  `reverse` primitives. Every motion result tells ROSA when that IR safety rule
+  fired, including the escape primitives. The deterministic planner remains a
+  separate ROS 2 package, not an agent tool. The arm is not implemented.

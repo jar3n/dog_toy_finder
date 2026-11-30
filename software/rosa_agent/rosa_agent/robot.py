@@ -35,7 +35,8 @@ class RobotSession:
         self._grid_lock = threading.Lock()
         self._grid = None
         self._grid_time = 0.0
-        self.grid_sub = self.create_subscription(
+        self._grid_version = 0
+        self.grid_sub = self.mover.create_subscription(
             OccupancyGrid, MAP_TOPIC, self._on_grid, qos_profile_sensor_data
         )
 
@@ -44,6 +45,7 @@ class RobotSession:
         with self._grid_lock:
             self._grid = msg
             self._grid_time = time.time()
+            self._grid_version += 1
 
     def grid(self):
         """Return a recent /map occupancy grid, or None when mapping is absent."""
@@ -53,6 +55,11 @@ class RobotSession:
             if time.time() - self._grid_time > MAP_TIMEOUT:
                 return None
             return self._grid
+
+    def grid_version(self):
+        """Return the number of /map messages received so far."""
+        with self._grid_lock:
+            return self._grid_version
 
     def ready(self, timeout: float = 8.0) -> bool:
         """Return true once fused odometry has arrived."""
@@ -69,12 +76,15 @@ class RobotSession:
         return self.mover.pose()
 
     def close(self) -> None:
-        """Stop the robot, stop spinning, and release the ROS context."""
+        """Stop the robot and stop spinning.
+
+        The caller shuts down the shared rclpy context after every session has
+        closed, so another spinning node does not see an external shutdown.
+        """
         self.mover.stop()
         self.executor.shutdown()
         self.thread.join(timeout=2.0)
         self.mover.destroy_node()
-        rclpy.try_shutdown()
 
 
 _session = None

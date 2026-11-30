@@ -8,6 +8,7 @@ the ROS 2 container) and check that only the fused odometry topic is wired into
 the node and that non-zero commands are refused until it is fresh.
 """
 
+import math
 import os
 import sys
 import unittest
@@ -28,7 +29,9 @@ from feedback_gate import (  # noqa: E402
 try:
     import rclpy  # noqa: E402
     from nav_msgs.msg import Odometry  # noqa: E402
+    from std_msgs.msg import Bool  # noqa: E402
 
+    import dog_toy_finder_motion.mover as mover_module  # noqa: E402
     from dog_toy_finder_motion.mover import Mover  # noqa: E402
 
     HAS_ROS = True
@@ -104,6 +107,36 @@ class MoverEKFOnlyTests(unittest.TestCase):
             self.assertTrue(node.feedback_fresh())
             node.send(0.1, 0.0)
         finally:
+            node.destroy_node()
+
+    def test_turn_is_not_aborted_by_blocked_ir(self):
+        """Firmware vetoes forward only, so turns must still run while blocked."""
+        node = self.make_mover()
+        real_sleep = mover_module.time.sleep
+        try:
+            node._on_feedback(Odometry())
+            node._on_ir(Bool(data=True))
+            self.assertTrue(node.obstacle_ahead())
+
+            commands = []
+
+            def record_and_finish(forward, turn):
+                commands.append((forward, turn))
+                if turn != 0.0:
+                    # Pretend the first command reached the target so the loop
+                    # exits on the next iteration.
+                    node.lead = lambda *_args: 10.0
+
+            node.send = record_and_finish
+            node.stop = lambda: None
+            mover_module.time.sleep = lambda _seconds: None
+
+            node.turn(math.radians(30.0))
+
+            self.assertTrue(any(turn > 0.0 for _forward, turn in commands))
+            self.assertFalse(node.failsafe_hit())
+        finally:
+            mover_module.time.sleep = real_sleep
             node.destroy_node()
 
 

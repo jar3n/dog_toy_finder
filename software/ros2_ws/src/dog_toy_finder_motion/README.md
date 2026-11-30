@@ -24,8 +24,10 @@ EKF estimate is missing or older than `feedback_timeout`. The Pico's 500 ms
 
 ## Pico failsafe (IR reflex)
 
-The Pico brakes and blocks forward/turn commands while its IR sensor sees an
-obstacle, allowing only stepped reverse. ROS knows it happened because:
+The Pico vetoes positive linear `/cmd_vel` commands while its forward-facing IR
+sensor sees an obstacle. It never generates a motor command: turns and reverse
+pass through unchanged, so ROSA can escape with `turn_left`, `turn_right`, and
+`reverse`. ROS knows the sensor state because:
 
 - The Pico publishes the debounced sensor state on `/ir_obstacle/detected`
   (10 Hz), and `Mover` subscribes to it.
@@ -33,18 +35,18 @@ obstacle, allowing only stepped reverse. ROS knows it happened because:
   `/pico/log` as `rcl_interfaces/msg/Log`; check with
   `ros2 topic echo /pico/log`.
 
-When `/ir_obstacle/detected` is true during a move, `straight()` (forward
-only — backward uses the Pico's stepped reverse) and `turn()` abort promptly
-instead of driving against the brake, log a warning, and latch the flag read
-with `failsafe_hit()`. `obstacle_ahead()` returns the latest IR value, and
-`clear_failsafe()` resets the flag (every move clears it at the start). Until
-the first IR message arrives, `obstacle_ahead()` is false, so a missing sensor
-does not block moves.
+When `/ir_obstacle/detected` is true during a forward `straight()` move, the
+move aborts promptly, logs a warning, and latches the flag read with
+`failsafe_hit()`. Turns and reverse moves continue while blocked, so ROSA can
+use `turn_left`, `turn_right`, and `reverse` to escape. `obstacle_ahead()`
+returns the latest IR value, and `clear_failsafe()` resets the flag (every move
+clears it at the start). Until the first IR message arrives,
+`obstacle_ahead()` is false, so a missing sensor does not block moves.
 
 | Method | Meaning |
 |---|---|
 | `obstacle_ahead()` | latest `/ir_obstacle/detected` value |
-| `failsafe_hit()` | true when the failsafe interrupted the last move |
+| `failsafe_hit()` | true when the IR veto interrupted the last forward move |
 | `clear_failsafe()` | reset the failsafe flag |
 
 ## Moves

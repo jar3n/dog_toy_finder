@@ -278,8 +278,9 @@ autonomous commands may resume; tune it with the `CMD_VEL_*` values in
 commands while `/odometry/filtered` is missing or stale
 (`CMD_VEL_ODOMETRY_TIMEOUT`), so the EKF must be healthy before the robot moves.
 
-The Pico's IR reflex still brakes in front of an obstacle and the 500 ms
-`/cmd_vel` watchdog still stops the motors if key publishing stops.
+The Pico's IR reflex still vetoes forward commands while the sensor sees an
+obstacle, and the 500 ms `/cmd_vel` watchdog still stops the motors if command
+publishing stops. Turns and reverse pass through the IR veto.
 
 ## 5. Run the full test evaluation
 
@@ -294,32 +295,37 @@ cd /workspace
 
 ### 5.1 LLM (ROSA) planner
 
-ROSA has exactly six tools: `forward`, `reverse`, `turn_left`, `turn_right`,
-`scan`, and `go_to_frontier`. For a find task the model extracts the named toy
+ROSA has exactly seven tools: `forward`, `reverse`, `turn_left`, `turn_right`,
+`scan`, `find_nearest_frontier`, and `drive_to_toy`. The four primitive tools are
+the only way the robot drives. For a find task the model extracts the named toy
 from the prompt and calls `scan(target)`, which spins the robot 360 degrees in
 eight 45-degree stops and takes a fresh stereo pair at each stop. Every capture
 records the toy's position and notes any object vision reports blocking the
 centre of the path. Obstacle positions are approximate because the vision
 answer names the blocker but does not measure its own range; ROSA places it a
 conservative 0.8 m ahead at capture time and merges it into the planning map. If
-it finds a toy, it follows an obstacle-free route toward it, aims at it, and
-asks vision for one fresh reading to report whether it is still heading toward
-the toy. If the check says no, the model calls `scan(target)` again to re-aim.
-If no match is visible, the model calls `go_to_frontier()` to drive to a safe
-frontier approach point near known-free and unknown cells on the mapping node's
-`/map`, then calls `scan(target)` again.
+it finds a toy, `scan` only reports the position; the model calls
+`drive_to_toy()` to follow an obstacle-free route toward it using the motion
+primitives. Arrival is confirmed when the mapper publishes a fresh IR,
+stereo-depth, or multi-sensor occupied cell (`/map` value 100, 75, or 85) beside
+both the robot and the recorded toy; vision-only cells (60, 70) do not count.
+The Pico IR forward veto still protects the motors but is not the arrival
+signal. If no match is visible, the model calls
+`find_nearest_frontier()` to report a safe frontier near known-free and unknown
+cells on the mapping node's `/map`, drives there with primitives, then calls
+`scan(target)` again.
 Routes inflate mapped obstacles by the robot footprint (0.16 m wide, 0.18 m long
 by default, plus 0.03 m margin); unknown cells stay traversable but expensive,
 so the robot can start from an empty map and approach a toy seen before the area
 is mapped. Incremental D* Lite prefers known, open space and repairs the route
 as new cells are mapped, and the Pico IR reflex remains the final collision
 layer for obstacles the map does not yet describe.
-Vision processing, frontier planning, clearance-aware waypoint following, and
+Vision processing, frontier finding, clearance-aware primitive commands, and
 hidden toy/obstacle state are handled behind those tools; there are no separate sensor, map,
 navigation, or failsafe tools. The vision node must be running first (see
-section 4), otherwise each stereo-pair check times out. Frontier exploration
-requires the mapping node from section 8; without `/map`, `go_to_frontier()`
-reports that it cannot explore.
+section 4), otherwise each stereo-pair check times out. Frontier finding
+requires the mapping node from section 8; without `/map`,
+`find_nearest_frontier()` reports that it cannot find a frontier.
 
 ```bash
 cd /workspace/software/rosa_agent
@@ -335,11 +341,12 @@ python3 -m rosa_agent --output-csv "/workspace/data/planning/plan1/planning_tria
 ```
 
 In the interactive session, ask for a find task ("Go find the green ball toy");
-the agent calls `scan("green ball")`, which reports its post-move vision heading
-check. If that scan finds nothing it calls `go_to_frontier()` followed by
-`scan("green ball")` again. Each tool call has its own approval, and Ctrl-C
-stops it. The prompt tells the model to stop when
-`go_to_frontier()` reports no frontier or no `/map`.
+the agent calls `scan("green ball")` and then `drive_to_toy()`, which reports
+whether `/map` confirmed arrival from a fresh IR/depth cell. If the scan finds nothing, the agent
+calls `find_nearest_frontier()`, drives there with motion primitives, and calls
+`scan("green ball")` again. Each move has its own approval; the whole toy
+approach is approved once. Ctrl-C stops it. The prompt tells the model to stop
+when `find_nearest_frontier()` reports no frontier or no `/map`.
 
 For repeatable runs use the autonomous node (5.2). The toy-search harness
 (5.3) runs the same search loop through the experiments launch file, and the
@@ -626,10 +633,10 @@ map is restored on startup. **When moving the robot to a new environment,
 launch with `reset_map:=true`** (or set `RESET_MAP=true` in
 `scripts/full_system_eval.conf` before `launch_all.sh`); that deletes the saved
 snapshot and writes a new empty one so no stale map leaks into the new run.
-ROSA's `go_to_frontier()` reads `/map` to find the free-to-unknown boundary and
-can advance from an empty map; `scan()` reads it to plan routes around known
-obstacles that prefer mapped open space and can cross unmapped cells. Start the
-browser viewer:
+ROSA's `find_nearest_frontier()` reads `/map` to report the free-to-unknown
+boundary and can start from an empty map; `drive_to_toy()` reads it to plan
+routes around known obstacles that prefer mapped open space and can cross
+unmapped cells. Start the browser viewer:
 
 ```bash
 ros2 run dog_toy_finder_mapping map_webserver
@@ -700,26 +707,21 @@ needed) live in `tests_e2e/`:
 - Keep `ROSA_REQUIRE_APPROVAL=1` during development to avoid unintended motion.
 - The Pico's 500 ms `/cmd_vel` watchdog stops the robot if the computer or
   Wi-Fi link stalls.
-- The Pico also runs a local IR reflex: when the obstacle sensor sees something
-  within range it brakes and blocks forward commands. Reverse is only allowed
-  in small steps (about 4 cm per step by default), with a brake pause between
-  steps where a turn-in-place is allowed so the robot can back away and turn
-  around. There is no unrestricted reverse. This works without Wi-Fi. The
+- The Pico also runs a local IR reflex: while the forward-facing sensor sees an
+  obstacle, it replaces a positive linear `/cmd_vel` command with zero. It
+  never generates a motor command of its own; turns and reverse pass through
+  unchanged, so ROSA can use its `turn_left`, `turn_right`, and `reverse`
+  primitives to get out of a blocked spot. This works without Wi-Fi. The
   sensor is set to roughly 5 cm of reach in front of its mount, which is 0.12 m
   ahead of `base_link`; the map therefore marks IR obstacles at 0.17 m ahead of
-  the frame origin.
-  Configure it with `CMD_VEL_IR_REFLEX`,
-  `CMD_VEL_IR_REFLEX_REVERSE_STEPS`,
-  `CMD_VEL_IR_REFLEX_REVERSE_SPEED_M_S`,
-  `CMD_VEL_IR_REFLEX_REVERSE_STEP_MS`, and
-  `CMD_VEL_IR_REFLEX_REVERSE_PAUSE_MS` in
+  the frame origin. Configure it with `CMD_VEL_IR_REFLEX` in
   `firmware/pico_microros/config/cmd_vel_config.h`.
-- ROS knows when the failsafe fires: the Pico mirrors the reflex engage/clear
+- ROS knows the sensor state because the Pico mirrors the reflex engage/clear
   messages and the watchdog stop to `/pico/log`
   (`ros2 topic echo /pico/log`) and publishes `/ir_obstacle/detected`, which
-  the motion layer subscribes to. Forward moves and turns abort on that signal
-  and report it in the ROSA tool result instead of driving against the brake
-  until the deadline. ROSA has no separate failsafe tool.
+  the motion layer subscribes to. A move that is interrupted reports it in the
+  ROSA tool result; ROSA has no separate failsafe tool and handles escape with
+  its ordinary motion primitives.
 - Toy cells in `/map` are map memory for display; the local IR reflex is what
   prevents the robot from driving into an obstacle or toy. Do not rely on the
   map alone for collision avoidance.

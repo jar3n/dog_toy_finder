@@ -25,9 +25,14 @@ from std_msgs.msg import Bool, String
 
 
 class FakeRobot(Node):
-    """Integrates /cmd_vel_auto into /odometry/filtered; IR always clear."""
+    """Integrates /cmd_vel_auto into /odometry/filtered.
 
-    def __init__(self, node_name="fake_robot"):
+    By default IR stays clear. With ``ir_block_on_forward`` the sensor latches
+    blocked on the first forward command, which drives the fake `/map` publisher
+    to emit the IR/depth cell the ROSA toy-approach tool uses for arrival.
+    """
+
+    def __init__(self, node_name="fake_robot", ir_block_on_forward=False):
         super().__init__(node_name)
         self.odom_pub = self.create_publisher(
             Odometry, "/odometry/filtered", 10)
@@ -38,6 +43,8 @@ class FakeRobot(Node):
         self.theta = 0.0
         self.v = 0.0
         self.w = 0.0
+        self.ir_block_on_forward = bool(ir_block_on_forward)
+        self.ir_blocked = False
         self.lock = threading.Lock()
         self.create_subscription(Twist, "/cmd_vel_auto", self.on_cmd, 10)
         self.create_timer(0.05, self.tick)
@@ -46,6 +53,8 @@ class FakeRobot(Node):
         with self.lock:
             self.v = float(msg.linear.x)
             self.w = float(msg.angular.z)
+            if self.ir_block_on_forward and self.v > 0.0:
+                self.ir_blocked = True
 
     def tick(self):
         with self.lock:
@@ -53,6 +62,7 @@ class FakeRobot(Node):
             self.y += self.v * math.sin(self.theta) * 0.05
             self.theta += self.w * 0.05
             th, x, y = self.theta, self.x, self.y
+            ir_blocked = self.ir_blocked
         msg = Odometry()
         msg.header.frame_id = "odom"
         msg.pose.pose.position.x = x
@@ -60,22 +70,44 @@ class FakeRobot(Node):
         msg.pose.pose.orientation.z = math.sin(th / 2.0)
         msg.pose.pose.orientation.w = math.cos(th / 2.0)
         self.odom_pub.publish(msg)
-        self.ir_pub.publish(Bool())
+        self.ir_pub.publish(Bool(data=ir_blocked))
 
 
 class FakeMap(Node):
-    """Publishes a small known-free corridor with unknown edges on /map."""
+    """Publishes a known-free corridor plus IR/depth obstacle cells on /map.
+
+    While ``/ir_obstacle/detected`` is blocked, it also writes a value-85 cell
+    (multi-sensor agreement) ahead of the robot. That stands in for the mapper
+    fusing the forward IR hit with the stereo depth estimate of the toy.
+    """
 
     RESOLUTION = 0.05
     WIDTH = 200
     HEIGHT = 200
     ORIGIN = -5.0
+    DEPTH_HIT_RANGE = 0.45  # m ahead: toy depth merged with the IR hit
 
     def __init__(self, node_name="fake_map"):
         super().__init__(node_name)
         self.pub = self.create_publisher(
             OccupancyGrid, "/map", qos_profile_sensor_data)
+        self.pose = (0.0, 0.0, 0.0)
+        self.ir_blocked = False
+        self.create_subscription(Odometry, "/odometry/filtered", self.on_pose,
+                                 qos_profile_sensor_data)
+        self.create_subscription(Bool, "/ir_obstacle/detected", self.on_ir,
+                                 qos_profile_sensor_data)
         self.timer = self.create_timer(0.2, self.publish)
+
+    def on_pose(self, msg):
+        x = float(msg.pose.pose.position.x)
+        y = float(msg.pose.pose.position.y)
+        z = float(msg.pose.pose.orientation.z)
+        w = float(msg.pose.pose.orientation.w)
+        self.pose = (x, y, 2.0 * math.atan2(z, w))
+
+    def on_ir(self, msg):
+        self.ir_blocked = bool(msg.data)
 
     def _cell(self, x, y):
         col = int((x - self.ORIGIN) / self.RESOLUTION)
@@ -98,6 +130,12 @@ class FakeMap(Node):
                 row, col = self._cell(x, y)
                 if 0 <= row < self.HEIGHT and 0 <= col < self.WIDTH:
                     data[row * self.WIDTH + col] = 0
+        if self.ir_blocked:
+            hit_x = self.pose[0] + self.DEPTH_HIT_RANGE * math.cos(self.pose[2])
+            hit_y = self.pose[1] + self.DEPTH_HIT_RANGE * math.sin(self.pose[2])
+            row, col = self._cell(hit_x, hit_y)
+            if 0 <= row < self.HEIGHT and 0 <= col < self.WIDTH:
+                data[row * self.WIDTH + col] = 85  # IR + depth agreement
         msg.data = data
         self.pub.publish(msg)
 

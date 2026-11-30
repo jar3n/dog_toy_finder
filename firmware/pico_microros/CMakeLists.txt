@@ -63,6 +63,7 @@ add_executable(dtf_pico_fw
     encoder/encoder_ros.c
     motor/tb6612fng.c
     motor/cmd_vel.c
+    motor/ir_reflex.c
     ir_obstacle/ir_obstacle.c
     ir_obstacle/ir_obstacle_ros.c
     status_led/status_led.c

@@ -3,11 +3,13 @@
 This guide covers live comparison of planning models through ROSA. The same
 prompt is sent to every model, and one row per model is appended to the shared
 planning CSV. ROSA exposes only `forward`, `reverse`, `turn_left`, `turn_right`,
-`scan`, and `go_to_frontier`; ground-truth actions should use those names. A
-scan navigates around mapped obstacles toward a found toy on a footprint-safe
-route that prefers open space, aims at it, and uses a post-move vision check to
-report whether it is still heading toward the toy. If no toy is visible, the
-model should call `go_to_frontier()` and then scan again.
+`scan`, `find_nearest_frontier`, and `drive_to_toy`; ground-truth actions should
+use those names. `scan` only searches: if it finds a toy, the model should call
+`drive_to_toy()`, which navigates around mapped obstacles on a footprint-safe
+route that prefers open space, executes it with motion primitives, and treats a
+fresh IR/depth cell in the mapper's `/map` as arrival confirmation. If no toy is visible, the
+model should call `find_nearest_frontier()`, drive there with primitives, and
+then scan again.
 Vision-pipeline comparison is separate; see the
 [vision comparison guide](vision_comparison_guide.md).
 

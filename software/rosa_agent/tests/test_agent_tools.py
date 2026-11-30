@@ -1,9 +1,9 @@
-"""Pure-Python tests for the six-tool ROSA interface.
+"""Pure-Python tests for the seven-tool ROSA interface.
 
 The real ROS 2 sessions are replaced with in-memory fakes, so these tests run
 without rclpy, cameras, models, or robot motion. They cover tool registration,
-prompt text, the 360-degree scan contract, frontier exploration, and hidden
-scan-to-aim state.
+prompt text, the search-only scan contract, frontier queries, primitive-driven
+toy approach, and map-based arrival from IR/depth cells.
 """
 
 import math
@@ -96,7 +96,8 @@ EXPECTED_TOOLS = [
     "turn_left",
     "turn_right",
     "scan",
-    "go_to_frontier",
+    "find_nearest_frontier",
+    "drive_to_toy",
 ]
 LEGACY_TOOLS = [
     "get_pose",
@@ -137,6 +138,13 @@ class FakeGrid:
     def block(self, row, col):
         self.data[row * self.info.width + col] = 70
 
+    def mark(self, x, y, value):
+        """Set one world-coordinate cell to an occupancy value."""
+        row, col = navigation.world_to_cell(self, x, y)
+        if row is None:
+            raise ValueError("point outside fake map: %r" % ((x, y),))
+        self.data[row * self.info.width + col] = value
+
 
 class FakeMover:
     def __init__(self, pose):
@@ -145,6 +153,7 @@ class FakeMover:
         self.straights = []
         self.stops = 0
         self.failsafe = False
+        self.obstacle = False
 
     def turn(self, angle):
         self.turns.append(angle)
@@ -162,7 +171,7 @@ class FakeMover:
         return self.failsafe
 
     def obstacle_ahead(self):
-        return False
+        return self.obstacle
 
 
 class FakeRobot:
@@ -179,6 +188,17 @@ class FakeRobot:
 
     def grid(self):
         return self.grid_map
+
+
+class VersionedFakeRobot(FakeRobot):
+    """FakeRobot that simulates periodic /map publishes."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.grid_seq = 0
+
+    def grid_version(self):
+        return self.grid_seq
 
 
 class FakeVision:
@@ -206,7 +226,7 @@ class FakeVision:
         return result
 
 
-class SixToolTests(unittest.TestCase):
+class SevenToolTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._sleep = tools.time.sleep
@@ -228,12 +248,12 @@ class SixToolTests(unittest.TestCase):
         _robot_holder["robot"] = None
         _vision_holder["vision"] = None
 
-    def test_agent_registers_exactly_the_six_tools(self):
+    def test_agent_registers_exactly_the_seven_tools(self):
         agent.build_agent()
         registered = [fn.__name__ for fn in ROSA.captured["tools"]]
         self.assertEqual(registered, EXPECTED_TOOLS)
 
-    def test_prompt_describes_only_the_six_tools(self):
+    def test_prompt_describes_only_the_seven_tools(self):
         agent.build_agent()
         prompt = ROSA.captured["prompts"]
         text = " ".join(str(value) for value in prompt.__dict__.values())
@@ -241,15 +261,21 @@ class SixToolTests(unittest.TestCase):
             self.assertIn(name, text)
         self.assertIn("go find the green ball toy", text.lower())
         self.assertIn("scan('green ball')", text)
-        self.assertIn("go_to_frontier()", text)
+        self.assertIn("find_nearest_frontier()", text)
+        self.assertIn("drive_to_toy()", text)
         self.assertIn("frontier", text.lower())
         self.assertIn("avoids known obstacles", text.lower())
         self.assertIn("robot footprint", text.lower())
         self.assertIn("favours mapped open space", text.lower())
         self.assertIn("can cross unmapped space", text.lower())
         self.assertIn("call scan(target) again with the same target", text)
-        self.assertIn("post-move vision check", text)
-        self.assertIn("re-aim", text)
+        self.assertIn("IR forward veto", text)
+        self.assertIn("stereo-depth", text)
+        self.assertIn("fresh IR", text)
+        self.assertIn("/map confirmed arrival", text)
+        self.assertIn("confirmed arrival", text)
+        self.assertNotIn("go_to_frontier", text)
+        self.assertNotIn("post-move vision check", text)
         for name in LEGACY_TOOLS:
             self.assertIsNone(
                 re.search(
@@ -257,31 +283,25 @@ class SixToolTests(unittest.TestCase):
                 )
             )
 
-    def test_scan_sweeps_360_and_aims_at_found_toy(self):
+    def test_scan_sweeps_360_and_reports_toy_without_moving(self):
         answers = [{"target_visible": False} for _ in range(8)]
         answers[1] = {
-            "results": [
-                {"target_visible": False},
-                {"target_visible": True, "lateral_bearing_deg": 30.0,
-                 "distance_m": 0.3, "target": "green ball"},
-            ]
-        }
-        answers.append({
             "target_visible": True,
-            "lateral_bearing_deg": 0.0,
+            "lateral_bearing_deg": 30.0,
             "distance_m": 0.3,
             "target": "green ball",
-        })
+        }
         robot = FakeRobot(grid=FakeGrid())
         vision = FakeVision(answers)
         _robot_holder["robot"] = robot
         _vision_holder["vision"] = vision
 
         out = tools.scan("green ball")
-        self.assertEqual(vision.asks, ["green ball"] * 9)
-        self.assertEqual(len(robot.mover.turns), 9)  # 8 sweep + 1 aim
-        for angle in robot.mover.turns[:8]:
+        self.assertEqual(vision.asks, ["green ball"] * 8)
+        self.assertEqual(len(robot.mover.turns), 8)
+        for angle in robot.mover.turns:
             self.assertAlmostEqual(angle, math.radians(45.0))
+        self.assertEqual(robot.mover.straights, [])
         self.assertIn("8/8 stereo-pair checks", out)
         self.assertIn("8 45-degree turns", out)
         self.assertIn("Toy seen at stops 2", out)
@@ -292,12 +312,9 @@ class SixToolTests(unittest.TestCase):
         expected_heading = math.radians(45.0 + 30.0)
         self.assertAlmostEqual(toys[0]["x"], 0.3 * math.cos(expected_heading))
         self.assertAlmostEqual(toys[0]["y"], 0.3 * math.sin(expected_heading))
-
-        self.assertIn("already close enough to green ball", out)
-        self.assertIn("Aimed at green ball", out)
-        self.assertAlmostEqual(robot.mover.turns[-1], expected_heading)
-        self.assertIn("still heading toward it", out)
-        self.assertIn("0.0 deg left of centre", out)
+        self.assertIn("Call drive_to_toy()", out)
+        self.assertNotIn("Aimed at", out)
+        self.assertNotIn("Post-move vision check", out)
 
     def test_scan_notes_vision_obstacles_as_well_as_toys(self):
         answers = [{"target_visible": False} for _ in range(8)]
@@ -340,49 +357,65 @@ class SixToolTests(unittest.TestCase):
             expected_x, expected_y
         ), out)
 
-    def test_scan_follows_obstacle_aware_path_to_found_toy(self):
+    def test_drive_to_toy_uses_obstacle_aware_primitives_and_map_arrival(self):
         answers = [{"target_visible": False} for _ in range(8)]
         answers[1] = {
             "target_visible": True,
             "lateral_bearing_deg": 0.0,
             "distance_m": 1.0,
             "target": "green ball",
-            "obstacle_ahead": "cardboard box",
         }
-        answers.append({
-            "target_visible": True,
-            "lateral_bearing_deg": 0.0,
-            "distance_m": 0.4,
-            "target": "green ball",
-        })
         robot = FakeRobot(grid=FakeGrid())
         vision = FakeVision(answers)
         _robot_holder["robot"] = robot
         _vision_holder["vision"] = vision
+        tools.scan("green ball")
+        turns_after_scan = len(robot.mover.turns)
 
         captured = {}
-        original_follow = tools._follow_path
+        original_plan = tools.navigation.plan_near_goal
+        original_grid = robot.grid
+        arrival_grid = FakeGrid()
+        arrival_grid.data = list(robot.grid_map.data)
 
-        def spy_follow(fake_robot, points, what):
-            if what == "toy approach":
-                captured["points"] = list(points)
-            return original_follow(fake_robot, points, what)
+        def spy_plan(*args, **kwargs):
+            result = original_plan(*args, **kwargs)
+            captured["plan"] = result
+            return result
 
-        tools._follow_path = spy_follow
+        original_straight = robot.mover.straight
+
+        def straight_then_map_cell(distance):
+            original_straight(distance)
+            pose = robot.pose()
+            cell_x = pose[0] + 0.12 * math.cos(pose[2])
+            cell_y = pose[1] + 0.12 * math.sin(pose[2])
+            arrival_grid.mark(cell_x, cell_y, 85)
+
+        tools.navigation.plan_near_goal = spy_plan
+        robot.grid = lambda: arrival_grid
+        robot.mover.straight = straight_then_map_cell
         try:
-            out = tools.scan("green ball")
+            out = tools.drive_to_toy()
         finally:
-            tools._follow_path = original_follow
+            tools.navigation.plan_near_goal = original_plan
+            robot.grid = original_grid
+            robot.mover.straight = original_straight
 
-        self.assertTrue(captured["points"])
+        self.assertIn("Arrival at the toy is confirmed by", out)
+        self.assertIn("sensor agreement", out)
+        self.assertIn("value 85", out)
+        self.assertGreater(len(robot.mover.turns), turns_after_scan)
         self.assertTrue(robot.mover.straights)
-        self.assertIn("Navigated toward green ball", out)
-        obstacles = tools._SCAN_STATE["obstacles"]
-        self.assertEqual(len(obstacles), 1)
-        overlaid = navigation.overlay_obstacles(robot.grid_map, obstacles)
+        plan = captured["plan"]
+        self.assertIsNotNone(plan)
+        self.assertTrue(plan["points"])
+        overlaid = navigation.overlay_obstacles(
+            robot.grid_map, tools._SCAN_STATE["obstacles"]
+        )
         planning = navigation._PlanningMap(overlaid, navigation.DEFAULT_FOOTPRINT)
-        for x, y in captured["points"]:
-            cell = navigation.world_to_cell(overlaid, x, y)
+        for point_x, point_y in plan["points"]:
+            cell = navigation.world_to_cell(overlaid, point_x, point_y)
             self.assertIsNotNone(cell)
             self.assertFalse(planning.blocked_at(*cell))
 
@@ -401,70 +434,133 @@ class SixToolTests(unittest.TestCase):
         self.assertAlmostEqual(obstacles[0]["bearing_deg"], -15.0)
         self.assertFalse(obstacles[0]["estimated"])
 
-    def test_scan_reports_when_post_move_vision_loses_heading(self):
+    def test_drive_to_toy_reports_when_map_has_no_arrival_cell(self):
         answers = [{"target_visible": False} for _ in range(8)]
-        answers[2] = {
+        answers[1] = {
             "target_visible": True,
-            "lateral_bearing_deg": -10.0,
-            "distance_m": 0.3,
+            "lateral_bearing_deg": 0.0,
+            "distance_m": 1.0,
             "target": "green ball",
         }
-        answers.append({
-            "target_visible": True,
-            "lateral_bearing_deg": -40.0,
-            "distance_m": 0.35,
-            "target": "green ball",
-        })
         robot = FakeRobot(grid=FakeGrid())
         vision = FakeVision(answers)
         _robot_holder["robot"] = robot
         _vision_holder["vision"] = vision
+        tools.scan("green ball")
 
-        out = tools.scan("green ball")
-        self.assertEqual(vision.asks, ["green ball"] * 9)
-        self.assertIn("no longer heading toward it", out)
-        self.assertIn("40.0 deg right of centre", out)
-        self.assertNotIn("still heading toward it", out)
+        out = tools.drive_to_toy()
 
-    def test_scan_without_a_found_toy_does_not_aim_or_explore(self):
+        self.assertIn("no fresh IR/depth cell", out)
+        self.assertIn("arrival is not confirmed", out)
+        self.assertEqual(vision.asks, ["green ball"] * 8)
+        self.assertTrue(robot.mover.straights)
+
+    def test_scan_without_a_found_toy_does_not_move(self):
         robot = FakeRobot(grid=FakeGrid())
         vision = FakeVision([{"target_visible": False}])
         _robot_holder["robot"] = robot
         _vision_holder["vision"] = vision
 
         out = tools.scan("blue bone")
-        self.assertIn("did not aim", out)
-        self.assertIn("Call go_to_frontier()", out)
+        self.assertIn("did not move", out)
+        self.assertIn("Call find_nearest_frontier()", out)
         self.assertNotIn("Drove to frontier", out)
         self.assertEqual(vision.asks, ["blue bone"] * 8)
         self.assertEqual(len(robot.mover.turns), 8)
         self.assertEqual(robot.mover.straights, [])
         self.assertEqual(tools._SCAN_STATE["explorations"], 0)
 
-    def test_go_to_frontier_drives_along_free_cells(self):
+    def test_find_nearest_frontier_reports_goal_without_moving(self):
         robot = FakeRobot(grid=FakeGrid())
         _robot_holder["robot"] = robot
 
-        out = tools.go_to_frontier()
-        self.assertIn("Drove to frontier", out)
-        self.assertEqual(tools._SCAN_STATE["explorations"], 1)
-        x, y, _heading = robot.pose()
-        self.assertGreater(math.hypot(x, y), 0.2)
-        self.assertTrue(robot.mover.straights)
-        row, col = navigation.world_to_cell(robot.grid_map, x, y)
-        self.assertLessEqual(
-            robot.grid_map.data[row * robot.grid_map.info.width + col], 0
-        )
+        out = tools.find_nearest_frontier()
 
-    def test_go_to_frontier_without_a_map_does_not_move(self):
+        self.assertIn("Nearest frontier at", out)
+        self.assertIn("Suggested primitives:", out)
+        self.assertIn("The robot did not move", out)
+        self.assertEqual(tools._SCAN_STATE["explorations"], 1)
+        self.assertEqual(robot.mover.turns, [])
+        self.assertEqual(robot.mover.straights, [])
+
+    def test_find_nearest_frontier_without_a_map_does_not_move(self):
         robot = FakeRobot(grid=None)
         _robot_holder["robot"] = robot
 
-        out = tools.go_to_frontier()
+        out = tools.find_nearest_frontier()
+
         self.assertIn("No /map occupancy grid", out)
         self.assertEqual(tools._SCAN_STATE["explorations"], 0)
         self.assertEqual(robot.mover.turns, [])
         self.assertEqual(robot.mover.straights, [])
+
+    def test_drive_to_toy_without_a_scan_does_not_move(self):
+        robot = FakeRobot(grid=FakeGrid())
+        _robot_holder["robot"] = robot
+
+        out = tools.drive_to_toy()
+
+        self.assertIn("No toy was recorded", out)
+        self.assertEqual(robot.mover.turns, [])
+        self.assertEqual(robot.mover.straights, [])
+
+    def test_drive_to_toy_ir_veto_without_map_cell_does_not_confirm_arrival(self):
+        robot = FakeRobot(grid=FakeGrid())
+        robot.mover.obstacle = True
+        tools._SCAN_STATE["toys"].append({
+            "x": 1.0, "y": 0.0, "label": "green ball",
+            "distance_m": 1.0, "bearing_deg": 0.0,
+        })
+        _robot_holder["robot"] = robot
+
+        out = tools.drive_to_toy()
+
+        self.assertIn("IR safety rule is active", out)
+        self.assertIn("arrival is not confirmed", out)
+        self.assertEqual(robot.mover.turns, [])
+        self.assertEqual(robot.mover.straights, [])
+
+    def test_map_arrival_uses_ir_depth_cells_not_vision_memory(self):
+        target = {"x": 0.3, "y": 0.0, "label": "green ball"}
+        robot = FakeRobot(grid=FakeGrid())
+        robot.grid_map.mark(0.3, 0.0, 60)  # toy marker: vision memory
+        self.assertIsNone(tools._sensor_map_arrival(robot, target))
+        robot.grid_map.mark(0.3, 0.0, 70)  # vision-only obstacle
+        self.assertIsNone(tools._sensor_map_arrival(robot, target))
+
+        robot.grid_map.mark(0.3, 0.0, 75)  # stereo depth
+        depth = tools._sensor_map_arrival(robot, target)
+        self.assertIsNotNone(depth)
+        self.assertEqual(depth["value"], 75)
+        self.assertIn("stereo depth", tools._arrival_text(depth))
+
+        robot.grid_map.mark(0.3, 0.0, 85)  # multi-sensor agreement
+        agreement = tools._sensor_map_arrival(robot, target)
+        self.assertEqual(agreement["value"], 85)
+        self.assertIn("sensor agreement", tools._arrival_text(agreement))
+
+    def test_map_arrival_requires_a_new_map_message(self):
+        target = {"x": 0.3, "y": 0.0, "label": "green ball"}
+        robot = VersionedFakeRobot(grid=FakeGrid())
+        robot.grid_map.mark(0.3, 0.0, 100)
+        self.assertIsNone(tools._sensor_map_arrival(robot, target, 0))
+        robot.grid_seq = 1
+        evidence = tools._sensor_map_arrival(robot, target, 0)
+        self.assertIsNotNone(evidence)
+        self.assertEqual(evidence["value"], 100)
+        self.assertIn("IR", tools._arrival_text(evidence))
+
+    def test_leg_commands_respect_primitive_limits(self):
+        commands = tools._leg_commands(5.0, math.radians(400.0))
+
+        forwards = [amount for name, amount in commands if name == "forward"]
+        turns = [amount for name, amount in commands if name != "forward"]
+        self.assertTrue(forwards)
+        self.assertTrue(turns)
+        self.assertLessEqual(max(forwards), tools.MAX_DISTANCE)
+        self.assertLessEqual(max(turns), tools.MAX_TURN_DEGREES)
+        self.assertAlmostEqual(sum(forwards), 5.0)
+        self.assertAlmostEqual(sum(turns), 40.0)
 
     def test_motion_tools_have_no_direction_argument(self):
         robot = FakeRobot()
@@ -476,6 +572,37 @@ class SixToolTests(unittest.TestCase):
         self.assertIn("Invalid turn_right", tools.turn_right("200"))
         self.assertEqual(robot.mover.straights, [])
         self.assertEqual(robot.mover.turns, [])
+
+    def test_forward_result_reports_ir_safety_veto(self):
+        robot = FakeRobot()
+        robot.mover.obstacle = True
+        _robot_holder["robot"] = robot
+
+        out = tools.forward("0.2")
+
+        self.assertIn("IR safety rule triggered", out)
+        self.assertIn("vetoing forward commands", out)
+        self.assertIn("turn_left", out)
+        self.assertIn("turn_right", out)
+        self.assertIn("reverse", out)
+
+    def test_result_reports_ir_veto_that_aborted_a_move(self):
+        robot = FakeRobot()
+        robot.mover.failsafe = True
+        _robot_holder["robot"] = robot
+
+        out = tools.turn_left("30")
+
+        self.assertIn("IR safety rule triggered", out)
+        self.assertIn("The move was aborted early", out)
+
+    def test_no_ir_notice_when_sensor_is_clear(self):
+        robot = FakeRobot()
+        _robot_holder["robot"] = robot
+
+        out = tools.reverse("0.2")
+
+        self.assertNotIn("IR safety rule", out)
 
 
 if __name__ == "__main__":

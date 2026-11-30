@@ -9,12 +9,12 @@ never used as motion feedback, and a non-zero command is refused when the EKF
 estimate is missing or stale.
 
 The Mover also subscribes to the Pico IR sensor on /ir_obstacle/detected. The
-Pico runs a local reflex failsafe: it brakes and blocks forward/turn commands
-while an obstacle is within range, allowing only stepped reverse. Because the
-reflex and this topic share the same debounced sensor, ROS knows the failsafe
-engaged when /ir_obstacle/detected is true during a move. Forward moves and
-turns abort promptly in that case (instead of driving against the brake until
-the move deadline), and ``failsafe_hit()`` reports that it happened.
+Pico's hardware safety rule only vetoes positive linear commands while an
+obstacle is in range; turns and reverse pass through unchanged. Because the
+reflex and this topic share the same debounced sensor, ROS knows when that rule
+is active. Forward moves abort promptly on that signal (instead of driving
+against the veto until the move deadline) and ``failsafe_hit()`` reports it;
+turns and reverse moves continue so ROSA can use them to escape.
 """
 
 import math
@@ -130,7 +130,7 @@ class Mover(Node):
             return self._obstacle_ahead
 
     def failsafe_hit(self) -> bool:
-        """Return true when the Pico failsafe interrupted the last move."""
+        """Return true when the Pico IR veto interrupted the last forward move."""
         with self.lock:
             return self._failsafe_hit
 
@@ -144,8 +144,8 @@ class Mover(Node):
         with self.lock:
             self._failsafe_hit = True
         self.get_logger().warn(
-            "Pico failsafe: IR obstacle ahead during %s; move aborted. "
-            "Driver must reverse in small steps or wait for the path to clear."
+            "Pico IR safety rule: obstacle ahead during %s; forward move "
+            "aborted. Turns and reverse still pass through; use them to escape."
             % what
         )
 
@@ -204,9 +204,9 @@ class Mover(Node):
     def straight(self, distance: float) -> None:
         """Drive forward (positive) or backward (negative) in metres.
 
-        Forward moves abort as soon as the Pico IR failsafe reports an
-        obstacle ahead. Backward moves do not abort on the IR signal: the Pico
-        allows stepped reverse, so the move can still make progress.
+        Forward moves abort as soon as the Pico IR sensor reports an obstacle
+        ahead. Backward moves ignore the signal: the Pico only vetoes positive
+        linear commands, so reverse still makes progress.
         """
         self.clear_failsafe()
         if not self.feedback_fresh():
@@ -237,10 +237,8 @@ class Mover(Node):
     def turn(self, angle: float) -> None:
         """Turn in place by angle radians (positive = left / counter-clockwise).
 
-        Turns abort as soon as the Pico IR failsafe reports an obstacle
-        ahead: the Pico blocks turn-in-place while blocked (except during the
-        pause between reverse steps), so continuing would only drive against
-        the brake until the deadline.
+        Turns ignore the IR sensor: the Pico only vetoes forward commands, so
+        turning remains available to escape a blocked spot.
         """
         self.clear_failsafe()
         if not self.feedback_fresh():
@@ -252,9 +250,6 @@ class Mover(Node):
         while time.time() < deadline:
             if not self.feedback_fresh():
                 self._abort_for_stale_feedback("turn")
-                break
-            if self.obstacle_ahead():
-                self._note_failsafe("turn")
                 break
             error = wrap_angle(target - self.pose()[2])
             if abs(error) <= ANGLE_TOL + self.lead(1, math.copysign(1.0, error)):

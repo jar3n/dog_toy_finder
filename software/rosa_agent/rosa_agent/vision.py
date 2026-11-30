@@ -64,10 +64,10 @@ class VisionSession:
         return result
 
     def close(self):
+        """Stop spinning and release this node; the caller shuts down rclpy."""
         self.executor.shutdown()
         self.thread.join(timeout=2.0)
         self.node.destroy_node()
-        rclpy.try_shutdown()
 
 
 _session = None
