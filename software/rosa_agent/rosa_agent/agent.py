@@ -19,7 +19,7 @@ from .prompts import build_prompts
 
 def ollama_model_name() -> str:
     """Return the configured Ollama model name."""
-    return os.environ.get("OLLAMA_MODEL", "llama3.2")
+    return os.environ.get("OLLAMA_MODEL", "qwen3.5:4b")
 
 
 def ollama_url() -> str:

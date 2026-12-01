@@ -43,7 +43,7 @@ def _unload(model):
 def build_parser():
     parser = argparse.ArgumentParser(description="Dog Toy Finder ROSA agent")
     parser.add_argument("--model", default=None,
-                        help="single Ollama model to use (default: OLLAMA_MODEL)")
+                        help="single Ollama model to use (default: qwen3.5:4b)")
     parser.add_argument("--compare", default=None,
                         help="comma-separated list of models to compare on one prompt")
     parser.add_argument("--prompt", default=None,
