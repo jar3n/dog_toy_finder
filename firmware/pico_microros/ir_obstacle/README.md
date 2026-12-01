@@ -5,8 +5,11 @@ simple debounce filter. `ir_obstacle_ros.c` / `ir_obstacle_ros.h` publish the
 result as `std_msgs/msg/Bool` on `/ir_obstacle/detected`.
 
 The KS0051 is an infrared proximity sensor with an adjustable range of 2-40 cm.
-It outputs a TTL signal (active high by default) when an obstacle is detected
-and has an enable (EN) line. See the [module documentation](https://docs.keyestudio.com/projects/KS0051/en/latest/docs/KS0051.html).
+On this robot it is set to about 5 cm: the Bool becomes true when an obstacle is
+within roughly 5 cm in front of the sensor. The sensor is mounted 0.12 m ahead
+of `base_link`, so the mapper treats a hit as an obstacle about 0.17 m ahead of
+the robot frame origin. It outputs a TTL signal (active high by default) when
+an obstacle is detected and has an enable (EN) line. See the [module documentation](https://docs.keyestudio.com/projects/KS0051/en/latest/docs/KS0051.html).
 
 ## Wiring
 
@@ -14,17 +17,15 @@ and has an enable (EN) line. See the [module documentation](https://docs.keyestu
 |---|---|---|
 | VCC | 3V3 | 3.3-5 V supply |
 | GND | GND | common ground |
-| S | GPIO10 | digital signal, active high by default |
-| EN | GPIO11 | high enables the sensor |
+| S | GPIO4 | digital signal, active high by default |
+| EN | GPIO5 | high enables the sensor |
 
-These pins are free on the Pico 2 W and do not overlap the encoders
-(GPIO6-9), the IMU (GPIO14/15), the motor controller (GPIO16-22), or the
-wireless chip (GPIO23/24/25/29).
+Free GPIOs on the Pico 2 W include 0-3, 10-13, 26-28.
 
 ## Configuration
 
 Pins live in `../config/pinout.h`; timing and topic live in
-`../config/ir_obstacle_config.h` (created from the `.example.h` by the build).
+`../config/ir_obstacle_config.h`.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -33,10 +34,32 @@ Pins live in `../config/pinout.h`; timing and topic live in
 | `IR_OBSTACLE_ACTIVE_LEVEL` | 1 | 1 = obstacle when signal is HIGH |
 | `IR_OBSTACLE_PUBLISH_PERIOD_MS` | 100 | publish rate (10 Hz) |
 
+## Local reflex stop
+
+The sensor is not only published to ROS 2. `motor/cmd_vel.c` also reads the
+debounced result every control cycle and filters the incoming `/cmd_vel`
+command. Because the sensor faces forward, the only hardware safety rule is to
+replace a positive linear command with zero while an obstacle is detected. The
+reflex runs on the Pico, so forward motion is still blocked if Wi-Fi or the ROS
+2 computer stalls. Angular commands and reverse pass through unchanged: the
+Pico never creates a motor command that ROS did not request.
+
+The Pico implements no recovery policy. ROSA decides how to escape a blocked
+spot with its `turn_left`, `turn_right`, and `reverse` tools.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `CMD_VEL_IR_REFLEX` | 1 | 1 = veto forward commands on an obstacle, 0 = ignore the sensor |
+
+The filter lives in `../motor/ir_reflex.c` and is testable on a host with
+`python3 -m unittest discover -s firmware/tests` from the repository root. It
+logs transitions when it engages and clears, so a steady obstacle does not
+flood the log.
+
 ## micro-ROS note
 
-This driver adds one publisher, bringing the total to four. The default
-`libmicroros.a` is built with `RMW_UXRCE_MAX_PUBLISHERS=3`, so the publisher
-init will fail until the library is rebuilt with `=4` (see
-`docker/microros_builder/microros/colcon.meta`). The sensor still reads and
-logs over Wi-Fi/serial in the meantime.
+This driver adds one publisher. `libmicroros.a` is built with
+`RMW_UXRCE_MAX_PUBLISHERS=4`, so the log, IMU, `/joint_states`, and IR
+publishers all fit. The `/cmd_vel` subscriber uses one of the two
+`RMW_UXRCE_MAX_SUBSCRIPTIONS` slots. If you add more ROS entities, rebuild the
+library with `docker/microros_builder/microros/colcon.meta`.

@@ -1,4 +1,4 @@
-# == DO NOT EDIT THE FOLLOWING LINES for the Raspberry Pi Pico VS Code Extension to work ==
+# == DO NOT EDIT THE FOLLOWING LINES: used by Raspberry Pi VS Code Extension ==
 if(WIN32)
     set(USERHOME $ENV{USERPROFILE})
 else()
@@ -11,7 +11,7 @@ set(picoVscode ${USERHOME}/.pico-sdk/cmake/pico-vscode.cmake)
 if (EXISTS ${picoVscode})
     include(${picoVscode})
 endif()
-# ====================================================================================
+# =============================================================================
 
 cmake_minimum_required(VERSION 3.13)
 
@@ -44,13 +44,9 @@ function(dtf_provide_local_config name)
     endif()
 endfunction()
 
+# Only the Wi-Fi config holds credentials and is kept out of git. All other
+# config headers are committed and edited in place.
 dtf_provide_local_config(wifi_config)
-dtf_provide_local_config(ros_config)
-dtf_provide_local_config(imu_config)
-dtf_provide_local_config(encoder_config)
-dtf_provide_local_config(motor_config)
-dtf_provide_local_config(cmd_vel_config)
-dtf_provide_local_config(ir_obstacle_config)
 
 add_executable(dtf_pico_fw
     dtf_pico_fw_main.c
@@ -67,8 +63,10 @@ add_executable(dtf_pico_fw
     encoder/encoder_ros.c
     motor/tb6612fng.c
     motor/cmd_vel.c
+    motor/ir_reflex.c
     ir_obstacle/ir_obstacle.c
     ir_obstacle/ir_obstacle_ros.c
+    status_led/status_led.c
 )
 
 # micro ros library
@@ -94,6 +92,7 @@ target_include_directories(dtf_pico_fw PRIVATE
 target_link_libraries(dtf_pico_fw
     pico_stdlib
     pico_cyw43_arch_lwip_threadsafe_background
+    pico_lwip_mdns
     hardware_i2c
     hardware_pwm
     hardware_clocks

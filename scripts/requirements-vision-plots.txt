@@ -1,0 +1,2 @@
+# Dependencies for scripts/plot_vision_eval.py.
+matplotlib>=3.7

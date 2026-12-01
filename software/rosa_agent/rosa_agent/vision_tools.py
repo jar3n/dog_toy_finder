@@ -1,101 +1,127 @@
-"""ROSA tools that use the stereo vision node.
+"""Internal vision-result helpers used by ROSA's check_for_toy tool.
 
-These tools ask the vision node (/vision/ask -> /vision/result) and report what
-the VLMs saw. They work whether one model or several are configured, and
-summarise the first model's answer for the planner.
+The agent no longer calls vision tools directly. ``check_for_toy()`` asks the
+vision node for one fresh stereo pair from the current heading and uses these
+helpers to interpret the result. Toy and obstacle positions are kept relative to
+the robot; obstacles also feed the movement logic. Neither is exposed as a
+separate ROSA tool.
 """
 
-import os
-
-from langchain_core.tools import tool
-
-from .vision import get_vision
+import math
 
 MAX_TARGET_LEN = 80
+NO_OBSTACLE_LABELS = ("", "none", "nothing", "no", "n/a", "clear", "path clear")
+# The live vision answer reports what blocks the centre of the path but does not
+# give that object's own range. The mapper makes the same assumption: place the
+# obstacle about this far ahead of the camera at the moment of the capture.
+ASSUMED_OBSTACLE_RANGE_M = 0.8
 
 
-def _summary(result):
-    if result is None:
-        return "No vision result (is the vision node running?)."
-    if result.get("error"):
-        return f"Vision error: {result['error']}"
-    entries = result.get("results") or []
-    if not entries:
-        return "Vision returned no answers."
-    first = entries[0]
-    lines = []
-    if len(entries) > 1:
-        lines.append("Compared %d models:" % len(entries))
-    for e in entries:
-        model = e.get("model", "?")
-        if e.get("error"):
-            lines.append(f"  {model}: ERROR {e['error']}")
+def _entries(result):
+    """Return the single-model entries from a /vision/result envelope."""
+    if not isinstance(result, dict):
+        return []
+    entries = result.get("results")
+    if isinstance(entries, list):
+        return [entry for entry in entries if isinstance(entry, dict)]
+    if "target_visible" in result:
+        return [result]
+    return []
+
+
+def _distance(entry):
+    """Return a positive finite distance in metres, or None."""
+    try:
+        value = float(entry.get("distance_m") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value > 0.0 else None
+
+
+def _bearing(entry):
+    """Return a finite lateral bearing in degrees, clamped to +/-90."""
+    for key in ("lateral_bearing_deg", "bearing_deg", "lateral_bearing"):
+        try:
+            value = float(entry.get(key))
+        except (TypeError, ValueError):
             continue
-        desc = e.get("description", "")
-        visible = e.get("target_visible", False)
-        pos = e.get("position", "none")
-        size = e.get("size", "none")
-        obstacle = e.get("obstacle_ahead", "none")
-        dist = e.get("distance_m")
-        extra = ""
-        if dist is not None:
-            extra = f", ~{dist:.2f} m"
-        lines.append(
-            f"  {model}: {desc} | target_visible={visible} position={pos} "
-            f"size={size} obstacle_ahead={obstacle}{extra} "
-            f"({e.get('seconds', 0):.1f}s)")
-    if len(entries) == 1:
-        e = entries[0]
-        if e.get("error"):
-            return f"Vision error: {e['error']}"
-        path = "clear" if e.get("path_clear") else f"blocked by {e.get('obstacle_ahead')}"
-        return (
-            f"{e.get('description', '')} Target visible: {e.get('target_visible')}. "
-            f"Position: {e.get('position')}, size: {e.get('size')}. "
-            f"Path ahead: {path}."
-        )
-    # Multi-model: also give a compact consensus line.
-    visible_votes = sum(1 for e in entries if e.get("target_visible"))
-    lines.append(f"Consensus: target visible in {visible_votes}/{len(entries)} models.")
-    return "\n".join(lines)
+        if math.isfinite(value):
+            return max(-90.0, min(90.0, value))
+    return 0.0
 
 
-@tool
-def describe_scene() -> str:
-    """Look at the stereo camera and describe what is in front of the robot."""
-    result = get_vision().ask("")
-    return _summary(result)
+def visible_toy(result, target):
+    """Return the first visible toy estimate in a vision result, or None.
 
-
-@tool
-def find_toy(target: str) -> str:
-    """Look for a toy and report whether it is visible and where it is.
-
-    target: the toy to look for, e.g. 'red ball' or 'blue bone'.
+    The result may contain one answer or several model answers. A toy counts
+    as found only when one answer says the target is visible and includes a
+    positive distance. Bearing is numeric and positive means robot-left.
     """
-    target = str(target).strip()[:MAX_TARGET_LEN]
-    if not target:
-        return "No target given. The robot did not look."
-    result = get_vision().ask(target)
-    return _summary(result)
+    for entry in _entries(result):
+        if not entry.get("target_visible"):
+            continue
+        distance = _distance(entry)
+        if distance is None:
+            continue
+        label = str(entry.get("target") or result.get("target") or target)
+        return {
+            "label": label.strip() or str(target),
+            "distance_m": distance,
+            "bearing_deg": _bearing(entry),
+        }
+    return None
 
 
-@tool
-def is_path_clear() -> str:
-    """Check whether the path straight ahead is clear of obstacles."""
-    result = get_vision().ask("")
-    if result is None or result.get("error"):
-        return result and result.get("error") or "No vision result."
-    obstacle = None
-    entries = result.get("results") or []
-    if entries:
-        obstacle = entries[0].get("obstacle_ahead", "none")
-    obstacle = obstacle or "none"
-    if obstacle.lower() in ("", "none", "nothing", "no", "n/a"):
-        return "Path ahead is clear."
-    return f"Path ahead is blocked by {obstacle}."
+def _first_number(entry, keys, default):
+    """Return the first finite numeric value among ``keys``, else ``default``."""
+    for key in keys:
+        try:
+            value = float(entry.get(key))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value):
+            return value
+    return default
+
+
+def visible_obstacles(result):
+    """Return obstacle estimates from one vision result.
+
+    ``obstacle_ahead`` names something blocking the centre of the path. When the
+    answer includes a separate obstacle range/bearing those are used; otherwise
+    the obstacle is placed a conservative distance straight ahead at capture
+    time. The target's own distance and bearing are deliberately not reused.
+    Results with several model answers are all inspected, and duplicate
+    obstacles are kept for the caller to merge. Bearings follow the toy
+    convention: positive means robot-left.
+    """
+    obstacles = []
+    for entry in _entries(result):
+        label = str(entry.get("obstacle_ahead") or "").strip()
+        if label.lower() in NO_OBSTACLE_LABELS:
+            continue
+        distance = _first_number(
+            entry, ("obstacle_distance_m", "obstacle_distance"), None
+        )
+        estimated = distance is None or distance <= 0.0
+        if estimated:
+            distance = ASSUMED_OBSTACLE_RANGE_M
+        bearing = _first_number(
+            entry,
+            ("obstacle_lateral_bearing_deg", "obstacle_bearing_deg",
+             "obstacle_bearing"),
+            0.0,
+        )
+        obstacles.append({
+            "label": label,
+            "distance_m": distance,
+            "bearing_deg": bearing,
+            "estimated": estimated,
+        })
+    return obstacles
 
 
 def close_vision():
+    """Release the process-wide /vision/ask session when the CLI exits."""
     from .vision import close_vision as _close
     _close()

@@ -14,6 +14,9 @@
 #include "pico/time.h"
 
 #include "config/cmd_vel_config.h"
+#include "ir_obstacle/ir_obstacle.h"
+#include "motor/ir_reflex.h"
+#include "ros/ros_log.h"
 #include "ros/ros_node.h"
 #include "wifi/wifi_log.h"
 
@@ -41,6 +44,9 @@ static bool first_command_reported = false;
 static bool invalid_command_reported = false;
 static bool drive_error_reported = false;
 static bool spin_error_reported = false;
+#if CMD_VEL_IR_REFLEX
+static ir_reflex_state_t reflex_state;
+#endif
 
 static uint64_t last_command_us = 0;
 static float target_linear_m_s = 0.0f;
@@ -141,13 +147,32 @@ static void apply_command(float linear_m_s, float angular_rad_s) {
 }
 
 /**
+ * Mirror reflex state changes to /pico/log as well as serial/UDP.
+ *
+ * The Pico only vetoes forward motion; ROS owns the rotate-first and reverse
+ * policy. Logging on transitions tells ROS when that veto engaged or cleared.
+ */
+#if CMD_VEL_IR_REFLEX
+static void report_reflex_events(ir_reflex_events_t events) {
+  if (events & IR_REFLEX_EVENT_ENGAGED) {
+    ros_log_printf("cmd_vel: IR obstacle ahead; forward commands blocked\n");
+  }
+  if (events & IR_REFLEX_EVENT_CLEARED) {
+    ros_log_printf("cmd_vel: IR path clear; forward commands resumed\n");
+  }
+}
+#endif
+
+/**
  * Stop both motors after a command timeout and clear the latched command.
  */
 static void stop_after_timeout(void) {
   if (motors_active) {
     tb6612fng_stop_all(motor_driver, CMD_VEL_STOP_BRAKE != 0);
     motors_active = false;
-    wifi_log_printf(
+    // The command watchdog is also a failsafe: mirror it to ROS so the
+    // computer knows the Pico stopped the robot on its own.
+    ros_log_printf(
       "cmd_vel: no command for %u ms; motors %s\n",
       (unsigned) CMD_VEL_TIMEOUT_MS,
       CMD_VEL_STOP_BRAKE ? "braked" : "coasting");
@@ -282,14 +307,19 @@ void cmd_vel_process(void) {
     return;
   }
 
-  // A zero timeout still polls the transport once, so this does not block.
-  rcl_ret_t status = rclc_executor_spin_some(&executor, 0);
-  if (status != RCL_RET_OK && status != RCL_RET_TIMEOUT) {
+  // Poll the subscription directly instead of rclc_executor_spin_some(), which
+  // has been crashing the Pico.
+  rcl_ret_t status = RCL_RET_OK;
+  bool took_message = false;
+  rmw_message_info_t message_info;
+  while ((status = rcl_take(&subscription, &incoming_command, &message_info, NULL)) == RCL_RET_OK) {
+    took_message = true;
+    twist_callback(&incoming_command);
+  }
+  if (status != RCL_RET_SUBSCRIPTION_TAKE_FAILED && status != RCL_RET_OK) {
     if (!spin_error_reported) {
       spin_error_reported = true;
-      wifi_log_printf(
-        "cmd_vel: executor spin failed (%d)\n",
-        (int) status);
+      wifi_log_printf("cmd_vel: rcl_take failed (%d)\n", (int) status);
     }
   }
 
@@ -305,5 +335,21 @@ void cmd_vel_process(void) {
     }
   }
 
+#if CMD_VEL_IR_REFLEX
+  float filtered_linear_m_s = 0.0f;
+  float filtered_angular_rad_s = 0.0f;
+  ir_obstacle_update();
+  ir_reflex_events_t events = ir_reflex_apply(
+    &reflex_state,
+    ir_obstacle_detected(),
+    target_linear_m_s,
+    target_angular_rad_s,
+    &filtered_linear_m_s,
+    &filtered_angular_rad_s);
+  report_reflex_events(events);
+
+  apply_command(filtered_linear_m_s, filtered_angular_rad_s);
+#else
   apply_command(target_linear_m_s, target_angular_rad_s);
+#endif
 }
