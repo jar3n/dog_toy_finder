@@ -695,6 +695,7 @@ class MapStateTests(unittest.TestCase):
         state.mark_ahead("ir_mask", 0.0, 0.0, 0.0, 0.25, 1)
         state.depth_hit_votes[5, 7] = 2
         state.depth_clear_votes[5, 8] = 1
+        state.searched_mask[4, 4] = True
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "maps" / "occupancy_map.npz"
@@ -712,6 +713,7 @@ class MapStateTests(unittest.TestCase):
                 self.assertIn("ir_obstacle_y", raw)
                 self.assertIn("depth_hit_votes", raw)
                 self.assertIn("depth_clear_votes", raw)
+                self.assertIn("searched_mask", raw)
                 self.assertNotIn("free_grid", raw)
             restored = MapState(META, state=saved)
 
@@ -723,7 +725,8 @@ class MapStateTests(unittest.TestCase):
             restored.vision_free_stamp, state.vision_free_stamp,
             rtol=0, atol=1e-6, equal_nan=True)
         for name in ("ir_mask", "vision_mask", "both_mask", "toy_mask",
-                     "depth_mask", "depth_hit_votes", "depth_clear_votes"):
+                     "depth_mask", "depth_hit_votes", "depth_clear_votes",
+                     "searched_mask"):
             np.testing.assert_array_equal(
                 getattr(restored, name), getattr(state, name))
         np.testing.assert_allclose(
@@ -738,6 +741,8 @@ class MapStateTests(unittest.TestCase):
         np.testing.assert_array_equal(restored.compose(), state.compose())
         np.testing.assert_array_equal(
             restored.compose_sources(), state.compose_sources())
+        np.testing.assert_array_equal(
+            restored.compose_searched(), state.compose_searched())
         self.assertEqual(restored.toys, state.toys)
 
     def test_save_and_load_restore_depth_hit_pose(self):
@@ -765,6 +770,62 @@ class MapStateTests(unittest.TestCase):
                 getattr(restored, name), getattr(state, name),
                 rtol=0, atol=1e-9, equal_nan=True)
 
+
+    def test_searched_mask_is_display_only_and_preserves_shading(self):
+        state = MapState(META)
+        state.vision_free_prob[5, 5] = 0.65
+        state.vision_free_stamp[5, 5] = 1.0
+        before = state.compose().copy()
+        before_sources = state.compose_sources().copy()
+        state.mark_searched_cells([(5, 5), (5, 6)])
+        np.testing.assert_array_equal(state.compose(), before)
+        np.testing.assert_array_equal(state.compose_sources(), before_sources)
+        searched = state.compose_searched()
+        self.assertEqual(searched[5, 5], 1)
+        self.assertEqual(searched[5, 6], 1)
+
+    def test_searched_mask_does_not_paint_obstacles_and_toy_clears_it(self):
+        state = MapState(META)
+        state.mark_patch("ir_mask", 0.25, 0.0, 0)
+        state.mark_searched_cells([(5, 7)])
+        self.assertFalse(state.searched_mask[5, 7])
+        state.mark_searched_cells([(5, 6)])
+        self.assertTrue(state.searched_mask[5, 6])
+        state.record_toy(0.15, 0.05, radius=0)
+        self.assertFalse(state.searched_mask[5, 6])
+
+    def test_load_migrates_v3_map_without_searched_mask(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "occupancy_map.npz"
+            state = MapState(META)
+            state.mark_traversed((1, 1), (1, 3))
+            state.vision_free_prob[5, 5] = 0.5
+            save_state(path, state.snapshot())
+            with np.load(path) as raw:
+                payload = dict(raw)
+            payload.pop("searched_mask", None)
+            payload["version"] = np.array([3], dtype=np.int64)
+            np.savez_compressed(path, **payload)
+            saved, reason = load_state(path, expected_meta=META)
+        self.assertIsNone(reason)
+        restored = MapState(META, state=saved)
+        self.assertFalse(restored.searched_mask.any())
+        np.testing.assert_array_equal(restored.compose(), state.compose())
+
+    def test_depth_map_marks_searched_only_for_observed_free_cells(self):
+        state = MapState(META)
+        decoded = {
+            "width": 1, "height": 1, "image_width": 10.0, "image_height": 10.0,
+            "fx": 5.0, "cx": 5.0, "depth": [0.25], "observed": [True],
+            "max_depth_m": 0.35,
+        }
+        covered = state.apply_depth_map(
+            (0.0, 0.0, 0.0), decoded, mark_searched=True)
+        self.assertGreater(covered, 0)
+        free_cell = state.world_to_cell(0.12, 0.0)
+        hit_cell = state.world_to_cell(0.25, 0.0)
+        self.assertTrue(state.searched_mask[free_cell[0], free_cell[1]])
+        self.assertFalse(state.searched_mask[hit_cell[0], hit_cell[1]])
     def test_saved_map_keeps_ir_pose_for_later_revisit_clear(self):
         state = MapState(META)
         state.mark_ahead("ir_mask", 0.0, 0.0, 0.0, 0.25, 1)

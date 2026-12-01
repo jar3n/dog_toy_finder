@@ -35,6 +35,11 @@
     waiting: true,
     data: new Array(200 * 200).fill(0),
   };
+  const DEFAULT_SEARCHED = {
+    version: 0,
+    waiting: true,
+    data: new Array(200 * 200).fill(0),
+  };
 
   // /map_sources labels. /map itself is a full occupancy probability:
   // -1 unknown, 0 certain free, 1..99 probable free, 100 definite occupied.
@@ -61,6 +66,7 @@
 
   let map = DEFAULT_MAP;
   let sources = DEFAULT_SOURCES;
+  let searched = DEFAULT_SEARCHED;
   let path = { points: [] };
   let toys = [];
   let frontier = null;
@@ -165,6 +171,7 @@
       + `  \u00b7  agreement ${counts.both}`
       + `  \u00b7  toy cells ${counts.toy}`
       + `  \u00b7  toys ${toys.length}`
+      + `  \u00b7  checked no toy ${counts.searched}`
       + (frontier
         ? `  \u00b7  frontier (${frontier.x.toFixed(2)}, `
           + `${frontier.y.toFixed(2)})`
@@ -188,18 +195,21 @@
 
     const data = map.data || [];
     const sourceData = sources.data || [];
+    const searchedData = searched.data || [];
     const counts = {
       certain: 0, probable: 0, ir: 0, vision: 0, depth: 0, both: 0, toy: 0,
+      searched: 0,
     };
     const size = Math.ceil(cell) + 0.5;
     for (let r = 0; r < map.height; r++) {
       for (let c = 0; c < map.width; c++) {
         const index = r * map.width + c;
         const value = data[index];
-        if (value === undefined || value === -1) continue;
         const source = sourceData[index] || 0;
         let color = null;
-        if (value === 100) {
+        if (value === undefined || value === -1) {
+          color = null;
+        } else if (value === 100) {
           color = SOURCE_COLORS.get(source) || '#cc3333';
           const layer = SOURCE_LAYERS.find(item => item.value === source);
           if (layer) counts[layer.key]++;
@@ -210,12 +220,23 @@
           color = probabilityColor(value);
           counts.probable++;
         }
-        if (!color) continue;
-        ctx.fillStyle = color;
         // Map row 0 is the lowest world Y. Canvas Y grows downward, so invert
         // the row before drawing; otherwise obstacles appear mirrored across
         // the robot's left/right axis.
-        ctx.fillRect(left + c * cell, bottom - (r + 1) * cell, size, size);
+        const x = left + c * cell;
+        const y = bottom - (r + 1) * cell;
+        if (color) {
+          ctx.fillStyle = color;
+          ctx.fillRect(x, y, size, size);
+        }
+        // A translucent orange wash marks squares a toy check observed and
+        // found empty. It is drawn over the occupancy/source colour so that
+        // the underlying shading is still visible.
+        if (searchedData[index]) {
+          ctx.fillStyle = 'rgba(255, 140, 0, 0.38)';
+          ctx.fillRect(x, y, size, size);
+          counts.searched++;
+        }
       }
     }
 
@@ -284,10 +305,11 @@
     polling = true;
     lastPoll = performance.now();
     try {
-      const [nextMap, nextSources, nextPath, nextToys, nextFrontier, nextRobot]
-        = await Promise.all([
+      const [nextMap, nextSources, nextSearched, nextPath, nextToys,
+        nextFrontier, nextRobot] = await Promise.all([
           fetchJSON('/map.json'),
           fetchJSON('/sources.json'),
+          fetchJSON('/searched.json'),
           fetchJSON('/path.json'),
           fetchJSON('/toys.json'),
           fetchJSON('/frontier.json'),
@@ -299,6 +321,8 @@
       }
       map = nextMap;
       sources = (nextSources && nextSources.data) ? nextSources : DEFAULT_SOURCES;
+      searched = (nextSearched && nextSearched.data)
+        ? nextSearched : DEFAULT_SEARCHED;
       path = nextPath || { points: [] };
       toys = (nextToys && nextToys.toys) || [];
       frontier = (nextFrontier && nextFrontier.frontier) || null;
@@ -309,6 +333,7 @@
         Number(map.stamp || 0).toFixed(3),
         map.waiting ? 'waiting' : 'live',
         Number(sources.version || 0),
+        Number(searched.version || 0),
         path.points.length,
         last ? `${last.x.toFixed(3)},${last.y.toFixed(3)}` : '',
         toys.length,

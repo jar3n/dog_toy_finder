@@ -295,6 +295,126 @@ def _penalty(planning, row, col):
     return score
 
 
+# /map_sources labels (must match map_storage.py)
+SOURCE_NONE = 0
+VISION_FREE = 65
+TOY = 60
+VISION_ONLY = 70
+DEPTH_ONLY = 75
+BOTH = 85
+IR_ONLY = 100
+
+
+def depth_observed_free_target(grid, sources_msg, pose, min_distance=0.25,
+                               max_distance=1.5, footprint=DEFAULT_FOOTPRINT):
+    """Return a nearby target in depth-observed, mostly-free space.
+
+    Prefers cells whose /map_sources label is vision/depth-derived free space
+    (VISION_FREE=65) and whose occupancy value is low. Unknown, certain-free-only
+    traversal, IR, and definite obstacles are excluded. The candidate with the
+    best score is returned; score favors mostly-free depth-observed space and
+    reachable distance, with a mild preference for headings reachable by
+    turning rather than reversing.
+    """
+    planning = planning_map(grid, footprint)
+    if planning is None or pose is None or sources_msg is None:
+        return None
+    data = getattr(sources_msg, "data", None)
+    if data is None or len(data) < planning.count:
+        return None
+    try:
+        px, py, yaw = float(pose[0]), float(pose[1]), float(pose[2])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not all(math.isfinite(v) for v in (px, py, yaw)):
+        return None
+
+    best = None
+    # Sample every cell; 200x200 is cheap.
+    for row in range(planning.height):
+        base = row * planning.width
+        for col in range(planning.width):
+            idx = base + col
+            src = int(data[idx])
+            if src != VISION_FREE:
+                continue
+            val = planning.value_at(row, col)
+            if val < 0 or val >= 60:  # must be mostly free/probable-free
+                continue
+            if planning.blocked_at(row, col):
+                continue
+            cx, cy = planning.cell_center(row, col)
+            dx, dy = cx - px, cy - py
+            dist = math.hypot(dx, dy)
+            if dist < min_distance or dist > max_distance:
+                continue
+            bearing = math.atan2(dy, dx) - yaw
+            # normalize
+            while bearing > math.pi:
+                bearing -= 2 * math.pi
+            while bearing < -math.pi:
+                bearing += 2 * math.pi
+            abs_bearing = abs(bearing)
+            # prefer turn-in-place reachable headings; reverse is last resort
+            reverse_penalty = 2.0 if abs_bearing > math.radians(120) else 0.0
+            # score: lower is better
+            score = (val / 100.0) + (dist / max_distance) * 0.3 + reverse_penalty + abs_bearing / math.pi * 0.2
+            if best is None or score < best[0]:
+                best = (score, dist, bearing, row, col, cx, cy, val, src)
+    if best is None:
+        return None
+    _, dist, bearing, row, col, cx, cy, val, src = best
+    return {
+        "goal": (cx, cy),
+        "row": row,
+        "col": col,
+        "distance_m": dist,
+        "bearing_rad": bearing,
+        "occupancy": val,
+        "source": src,
+    }
+
+
+def toy_blocked_by_obstacle(grid, pose, toy_xy, footprint=DEFAULT_FOOTPRINT):
+    """Return True when a definite map obstacle blocks the line to a toy.
+
+    Only definite occupied cells (value 100) count as blockers. Unknown and
+    probable-free cells are treated as passable for this check. The toy cell
+    itself and its immediate neighborhood are excluded so the toy's own marker
+    does not block the line of sight.
+    """
+    planning = planning_map(grid, footprint)
+    if planning is None or pose is None or toy_xy is None:
+        return False
+    try:
+        x0, y0 = float(pose[0]), float(pose[1])
+        x1, y1 = float(toy_xy[0]), float(toy_xy[1])
+    except (TypeError, ValueError, IndexError):
+        return False
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+        return False
+
+    dx, dy = x1 - x0, y1 - y0
+    distance = math.hypot(dx, dy)
+    if distance <= planning.resolution:
+        return False
+    steps = max(1, int(math.ceil(distance / (planning.resolution * 0.5))))
+    toy_cell = world_to_cell(grid, x1, y1)
+    for i in range(1, steps):
+        t = i / steps
+        x = x0 + dx * t
+        y = y0 + dy * t
+        cell = world_to_cell(grid, x, y)
+        if cell is None:
+            continue
+        row, col = cell
+        if toy_cell is not None and abs(row - toy_cell[0]) <= 1 and abs(col - toy_cell[1]) <= 1:
+            continue
+        if planning.blocked_at(row, col) or planning.value_at(row, col) >= DEFINITE_OCCUPIED:
+            return True
+    return False
+
+
 def farthest_frontier(grid, pose, min_distance=0.35,
                       footprint=DEFAULT_FOOTPRINT):
     """Return the farthest footprint-safe known/traversable-unknown target.

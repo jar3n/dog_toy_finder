@@ -62,7 +62,7 @@ import time
 
 import numpy as np
 
-MAP_VERSION = 3
+MAP_VERSION = 4
 
 # A nearer hit needs one extra confirmation when it contradicts a farther hit
 # seen from the same pose. Tolerances absorb odometry noise without letting a
@@ -174,6 +174,9 @@ class MapState:
             self.ir_obstacle_yaw = np.full(shape, np.nan, dtype=np.float32)
             self.ir_obstacle_x = np.full(shape, np.nan, dtype=np.float64)
             self.ir_obstacle_y = np.full(shape, np.nan, dtype=np.float64)
+            # Display-only evidence: cells a toy check actually observed and
+            # found empty. This never changes /map or /map_sources.
+            self.searched_mask = np.zeros(shape, dtype=bool)
             self.toys = []
             return
 
@@ -236,6 +239,10 @@ class MapState:
             dtype=np.float64, copy=True)
         self.ir_obstacle_x[~np.isfinite(self.ir_obstacle_x)] = np.nan
         self.ir_obstacle_y[~np.isfinite(self.ir_obstacle_y)] = np.nan
+        # Version 3 and older snapshots predate the toy-checked layer; start
+        # with nothing marked as checked.
+        self.searched_mask = np.array(
+            state.get("searched_mask", empty), dtype=bool, copy=True)
         # Old ``depth_free_mask`` evidence is deliberately ignored: depth
         # misses are not free-space evidence.
         self.toys = [tuple(float(value) for value in item)
@@ -255,6 +262,7 @@ class MapState:
             "ir_obstacle_yaw": shape,
             "ir_obstacle_x": shape,
             "ir_obstacle_y": shape,
+            "searched_mask": shape,
         }
         for name, wanted in expected.items():
             if getattr(self, name).shape != wanted:
@@ -463,6 +471,72 @@ class MapState:
             yaw=yaw,
             robot_pose=(x, y, yaw),
         )
+
+    def _searched_writable(self, rows, cols):
+        """Return which cells may be labelled checked-without-a-toy.
+
+        The layer is display-only, but it must not paint a cell the map already
+        treats as an obstacle: a wall is not evidence that the toy is absent.
+        """
+        occupied = (self.ir_mask | self.both_mask | self.vision_mask
+                    | self.depth_mask | self.toy_mask)
+        return ~occupied[rows, cols]
+
+    def mark_searched_cells(self, cells):
+        """Mark observed cells as checked for a toy and found empty."""
+        if not cells:
+            return 0
+        rows = np.fromiter((int(cell[0]) for cell in cells), dtype=np.int64)
+        cols = np.fromiter((int(cell[1]) for cell in cells), dtype=np.int64)
+        inside = ((rows >= 0) & (rows < self.meta["height"])
+                  & (cols >= 0) & (cols < self.meta["width"]))
+        rows, cols = rows[inside], cols[inside]
+        if rows.size == 0:
+            return 0
+        writable = self._searched_writable(rows, cols)
+        self.searched_mask[rows[writable], cols[writable]] = True
+        return int(np.count_nonzero(writable))
+
+    def mark_searched_wedge(self, pose, range_m, half_angle_rad):
+        """Mark a forward sector as checked when no depth map was available."""
+        if pose is None:
+            return 0
+        span = max(0.0, float(range_m))
+        half_angle = max(0.0, float(half_angle_rad))
+        if span <= 0.0:
+            return 0
+        px, py = float(pose[0]), float(pose[1])
+        yaw = float(pose[2])
+        resolution = self.meta["resolution"]
+        row0 = max(0, int(math.floor(
+            (py - span - self.meta["origin_y"]) / resolution)) - 1)
+        row1 = min(self.meta["height"], int(math.ceil(
+            (py + span - self.meta["origin_y"]) / resolution)) + 1)
+        col0 = max(0, int(math.floor(
+            (px - span - self.meta["origin_x"]) / resolution)) - 1)
+        col1 = min(self.meta["width"], int(math.ceil(
+            (px + span - self.meta["origin_x"]) / resolution)) + 1)
+        occupied = (self.ir_mask | self.both_mask | self.vision_mask
+                    | self.depth_mask | self.toy_mask)
+        marked = 0
+        for row in range(row0, row1):
+            for col in range(col0, col1):
+                cx, cy = self.cell_center(row, col)
+                dx, dy = cx - px, cy - py
+                distance = math.hypot(dx, dy)
+                if distance > span:
+                    continue
+                if distance > resolution * 0.5 and half_angle > 0.0:
+                    delta = math.atan2(
+                        math.sin(math.atan2(dy, dx) - yaw),
+                        math.cos(math.atan2(dy, dx) - yaw))
+                    if abs(delta) > half_angle:
+                        continue
+                if occupied[row, col]:
+                    continue
+                self.searched_mask[row, col] = True
+                marked += 1
+        return marked
 
     @staticmethod
     def _ground_ray(u, v, fx, cx):
@@ -681,7 +755,8 @@ class MapState:
                         vision_free_neighbor_weight=1.0,
                         vision_free_decay_m=None,
                         depth_hit_confirmations=1,
-                        depth_clear_confirmations=3, now=None):
+                        depth_clear_confirmations=3, now=None,
+                        mark_searched=False):
         """Fuse one depth map into the depth-derived evidence layers.
 
         Rays with a hit closer than the usable range mark occupied cells at the
@@ -703,7 +778,10 @@ class MapState:
         A nearer hit that replaces an older, farther depth hit seen from the
         same pose needs one extra confirmation. Stale evidence is replaced but
         never erased to unknown. Certain-free
-        cells are never downgraded to a probability by this method.
+        cells are never downgraded to a probability by this method. With
+        ``mark_searched`` every valid free-space cell observed by this frame is
+        also flagged in the display-only ``searched_mask``; cells on a hit or
+        beyond an occluder are not.
         """
         if pose is None or not isinstance(decoded, dict):
             return 0
@@ -929,12 +1007,26 @@ class MapState:
             self.vision_free_prob[row, col] = probability / total_weight
             self.vision_free_stamp[row, col] = now
 
+        if mark_searched:
+            # Only free-space cells before a hit are observed; the endpoint of
+            # a ray is a wall or the sensor's range limit, not checked floor.
+            self.mark_searched_cells(set(free_updates))
+
         return len(updated_cells)
 
     def record_toy(self, x, y, radius=1):
         """Mark toy occupancy after the caller has deduplicated the position."""
         self.toys.append((float(x), float(y)))
         self.mark_patch("toy_mask", x, y, radius)
+        # A toy found here contradicts an earlier "checked, no toy" label on
+        # the same squares, so clear the display-only layer around the toy.
+        cell = self.world_to_cell(x, y)
+        if cell is not None:
+            self.searched_mask[
+                max(0, cell[0] - radius):
+                min(self.meta["height"], cell[0] + radius + 1),
+                max(0, cell[1] - radius):
+                min(self.meta["width"], cell[1] + radius + 1)] = False
 
     def compose(self):
         """Return the full occupancy probability published on ``/map``.
@@ -995,6 +1087,10 @@ class MapState:
         sources[self.ir_mask] = IR_ONLY
         return sources
 
+    def compose_searched(self):
+        """Return the display-only toy-checked layer: 1 checked, 0 not."""
+        return self.searched_mask.astype(np.int8)
+
     def snapshot(self):
         """Return a copy of the source state for storage."""
         return {
@@ -1014,6 +1110,7 @@ class MapState:
             "ir_obstacle_yaw": self.ir_obstacle_yaw.copy(),
             "ir_obstacle_x": self.ir_obstacle_x.copy(),
             "ir_obstacle_y": self.ir_obstacle_y.copy(),
+            "searched_mask": self.searched_mask.copy(),
             "toys": list(self.toys),
         }
 
@@ -1059,6 +1156,10 @@ def save_state(path, state):
             state["ir_obstacle_x"], dtype=np.float64),
         "ir_obstacle_y": np.asarray(
             state["ir_obstacle_y"], dtype=np.float64),
+        "searched_mask": np.asarray(
+            state.get("searched_mask",
+                      np.zeros(state["certain_free_mask"].shape, dtype=bool)),
+            dtype=bool),
         "toys": toys,
     }
     for name in MASK_NAMES:
@@ -1103,7 +1204,7 @@ def load_state(path, expected_meta=None):
     try:
         with np.load(target, allow_pickle=False) as data:
             version = int(data["version"][0])
-            if version not in (1, 2, MAP_VERSION):
+            if version not in (1, 2, 3, MAP_VERSION):
                 return None, "unsupported saved map version %d" % version
             meta = {
                 "resolution": float(data["resolution"][0]),
@@ -1126,7 +1227,7 @@ def load_state(path, expected_meta=None):
                 "toys": [tuple(float(value) for value in row)
                          for row in data["toys"]],
             }
-            if version >= MAP_VERSION:
+            if version >= 3:
                 state["certain_free_mask"] = np.array(
                     data["certain_free_mask"], dtype=bool, copy=True)
                 state["vision_free_prob"] = np.array(
@@ -1174,6 +1275,11 @@ def load_state(path, expected_meta=None):
                     data[name] if name in data
                     else np.full(shape, np.nan, dtype=np.float64),
                     dtype=np.float64, copy=True)
+            # Version 3 and older maps have no toy-checked layer. The saved
+            # snapshot version is not bumped for this optional array.
+            state["searched_mask"] = np.array(
+                data["searched_mask"] if "searched_mask" in data
+                else np.zeros(shape, dtype=bool), dtype=bool, copy=True)
     except Exception as error:
         return None, "could not load %s: %s" % (target, error)
     return state, None

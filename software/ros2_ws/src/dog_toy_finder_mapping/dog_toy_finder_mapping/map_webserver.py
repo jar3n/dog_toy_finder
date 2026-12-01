@@ -1,12 +1,13 @@
 """Live 2D browser view of the robot's map.
 
 Subscribes to /map (nav_msgs/OccupancyGrid), /map_sources
-(std_msgs/Int8MultiArray), /tracked_path (nav_msgs/Path), /detected_toys
-(geometry_msgs/PoseArray), /frontier_target (geometry_msgs/PoseArray), and
-/odometry/filtered (nav_msgs/Odometry), then serves a self-refreshing page on
-port 8765. The page draws the occupancy probability ramp, obstacle provenance
-colours, travelled path, toy markers, the farthest frontier target chosen by
-ROSA, and the robot's current position and heading. The page itself lives in
+(std_msgs/Int8MultiArray), /map_searched (std_msgs/Int8MultiArray),
+/tracked_path (nav_msgs/Path), /detected_toys (geometry_msgs/PoseArray),
+/frontier_target (geometry_msgs/PoseArray), and /odometry/filtered
+(nav_msgs/Odometry), then serves a self-refreshing page on port 8765. The page
+draws the occupancy probability ramp, obstacle provenance colours, the
+toy-checked layer as an orange tint, travelled path, toy markers, the farthest
+frontier target chosen by ROSA, and the robot's current position and heading. The page itself lives in
 `web/` (HTML, CSS, and JavaScript) and uses Canvas2D only, with no WebGL,
 Three.js, or third-party JavaScript dependency. Python only serves the map data
 and files.
@@ -89,6 +90,8 @@ class MapWebServer(Node):
         self._map = None
         self._sources = None
         self._sources_version = 0
+        self._searched = None
+        self._searched_version = 0
         self._path = None
         self._toys = None
         self._frontier = None
@@ -98,6 +101,8 @@ class MapWebServer(Node):
                                  qos_profile_sensor_data)
         self.create_subscription(Int8MultiArray, "/map_sources", self.on_sources,
                                  qos_profile_sensor_data)
+        self.create_subscription(Int8MultiArray, "/map_searched",
+                                 self.on_searched, qos_profile_sensor_data)
         self.create_subscription(Path, "/tracked_path", self.on_path,
                                  qos_profile_sensor_data)
         self.create_subscription(PoseArray, "/detected_toys", self.on_toys,
@@ -175,6 +180,13 @@ class MapWebServer(Node):
                         data = node.empty_sources()
                     self._send(200, json.dumps(data).encode("utf-8"),
                                "application/json")
+                elif path == "/searched.json":
+                    with node._lock:
+                        data = node._searched
+                    if data is None:
+                        data = node.empty_searched()
+                    self._send(200, json.dumps(data).encode("utf-8"),
+                               "application/json")
                 elif path == "/path.json":
                     with node._lock:
                         data = node._path
@@ -238,6 +250,14 @@ class MapWebServer(Node):
             "data": [0] * (self.width * self.height),
         }
 
+    def empty_searched(self):
+        """Return no checked cells until the first /map_searched message."""
+        return {
+            "version": 0,
+            "waiting": True,
+            "data": [0] * (self.width * self.height),
+        }
+
     @staticmethod
     def origin_robot():
         """Return the odometry origin until the first pose arrives."""
@@ -261,6 +281,15 @@ class MapWebServer(Node):
             self._sources_version += 1
             self._sources = {
                 "version": self._sources_version,
+                "waiting": False,
+                "data": list(msg.data),
+            }
+
+    def on_searched(self, msg):
+        with self._lock:
+            self._searched_version += 1
+            self._searched = {
+                "version": self._searched_version,
                 "waiting": False,
                 "data": list(msg.data),
             }

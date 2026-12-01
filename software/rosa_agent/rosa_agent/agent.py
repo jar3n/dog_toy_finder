@@ -58,6 +58,7 @@ def build_agent(model: str = None, streaming: bool = False) -> ROSA:
         num_ctx=16384,
         base_url=ollama_url(),
     )
+    max_iterations = int(os.environ.get("ROSA_MAX_ITERATIONS", "25"))
     return ROSA(
         ros_version=2,
         llm=llm,
@@ -67,13 +68,16 @@ def build_agent(model: str = None, streaming: bool = False) -> ROSA:
             tools.turn_left,
             tools.turn_right,
             tools.check_for_toy,
-            tools.find_farthest_frontier,
+            tools.scan,
+            tools.find_open_space,
         ],
         prompts=build_prompts(),
         verbose=True,
         streaming=streaming,
         accumulate_chat_history=False,
-        max_iterations=10,
+        # Give the agent room to recover from failed checks/exploration loops
+        # without hitting the LangChain iteration cap too early.
+        max_iterations=max_iterations,
     )
 
 

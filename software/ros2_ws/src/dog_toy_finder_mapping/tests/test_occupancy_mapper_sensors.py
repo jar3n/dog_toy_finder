@@ -7,10 +7,13 @@ free, and both published arrays stay aligned.
 """
 
 import importlib.util
+import json
 import math
 import sys
 import types
 import unittest
+
+import numpy as np
 from pathlib import Path
 from unittest import mock
 
@@ -420,23 +423,29 @@ class OccupancyMapperSensorTests(unittest.TestCase):
         self.assertEqual(self.node.map_state.depth_hit_votes[100, 103], 0)
         self.assertEqual(self.node.map_state.depth_clear_votes[100, 103], 0)
 
-    def test_map_sources_is_published_aligned_with_map(self):
+    def test_map_sources_and_searched_are_published_aligned_with_map(self):
         self.node.on_pose(self._odometry(0.0, 0.0, 0.0))
         self.node.publish()
 
         grids = self.node.published["/map"]
         sources = self.node.published["/map_sources"]
+        searched = self.node.published["/map_searched"]
         self.assertEqual(len(grids), 1)
         self.assertEqual(len(sources), 1)
+        self.assertEqual(len(searched), 1)
         self.assertEqual(len(grids[0].data), self.node.w * self.node.h)
         self.assertEqual(len(sources[0].data), len(grids[0].data))
+        self.assertEqual(len(searched[0].data), len(grids[0].data))
         self.assertEqual([dim.label for dim in sources[0].layout.dim],
+                         ["height", "width"])
+        self.assertEqual([dim.label for dim in searched[0].layout.dim],
                          ["height", "width"])
         self.assertEqual(sources[0].layout.dim[0].size, self.node.h)
         self.assertEqual(sources[0].layout.dim[1].size, self.node.w)
-        self.assertEqual(sources[0].layout.data_offset, 0)
+        self.assertEqual(searched[0].layout.data_offset, 0)
         index = 100 * self.node.w + 101
         self.assertEqual(sources[0].data[index], self.storage.SOURCE_NONE)
+        self.assertEqual(searched[0].data[index], 0)
 
     def test_ir_source_label_is_published(self):
         self.node.last_pose = (0.0, 0.0, 0.0)
@@ -461,5 +470,45 @@ class OccupancyMapperSensorTests(unittest.TestCase):
         self.assertFalse(self.node.map_state.toy_mask[100, 103])
 
 
+
+    def test_explicit_no_toy_ask_marks_depth_observed_cells_as_searched(self):
+        self.node.last_pose = (0.0, 0.0, 0.0)
+        msg = types.SimpleNamespace(data=json.dumps({
+            "source": "ask",
+            "target": "dog toy",
+            "results": [{"target_visible": False}],
+            "depth_map": self._depth_map(0.17),
+        }))
+        self.node.on_vision(msg)
+        occupancy = self.node.map_state.compose().copy()
+        sources = self.node.map_state.compose_sources().copy()
+        self.node.publish()
+        searched = self.node.published["/map_searched"][-1]
+        self.assertEqual(searched.data[100 * self.node.w + 101], 1)
+        self.assertEqual(searched.data[100 * self.node.w + 103], 0)
+        # Display-only layer must not change occupancy/provenance.
+        np.testing.assert_array_equal(self.node.map_state.compose(), occupancy)
+        np.testing.assert_array_equal(
+            self.node.map_state.compose_sources(), sources)
+
+    def test_background_depth_only_does_not_mark_searched(self):
+        self.node.last_pose = (0.0, 0.0, 0.0)
+        msg = types.SimpleNamespace(data=json.dumps({
+            "source": "auto",
+            "depth_only": True,
+            "depth_map": self._depth_map(0.17),
+        }))
+        self.node.on_vision(msg)
+        self.assertFalse(self.node.map_state.searched_mask.any())
+
+    def test_explicit_no_toy_without_depth_falls_back_to_forward_wedge(self):
+        self.node.last_pose = (0.0, 0.0, 0.0)
+        msg = types.SimpleNamespace(data=json.dumps({
+            "source": "ask",
+            "target": "dog toy",
+            "results": [{"target_visible": False}],
+        }))
+        self.node.on_vision(msg)
+        self.assertTrue(self.node.map_state.searched_mask.any())
 if __name__ == "__main__":
     unittest.main()

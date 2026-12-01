@@ -5,6 +5,7 @@ Subscribes  /odometry/filtered    nav_msgs/Odometry
             /vision/result        std_msgs/String (JSON, optional)
 Publishes   /map                 nav_msgs/OccupancyGrid
             /map_sources         std_msgs/Int8MultiArray
+            /map_searched        std_msgs/Int8MultiArray (1 = toy checked, not found)
             /tracked_path        nav_msgs/Path
             /detected_toys       geometry_msgs/PoseArray
 
@@ -25,6 +26,12 @@ lives on the parallel ``/map_sources`` grid:
      75  depth obstacle
      85  two or more sensors agree (IR, vision, or depth)
     100  IR obstacle
+
+A toy check that finds nothing also marks the free-space cells it observed on
+``/map_searched``. That display-only layer never changes ``/map`` or
+``/map_sources``. The viewer draws it as a translucent orange tint, so the
+underlying occupancy or provenance shading stays visible. When the vision
+answer carries no depth map, a configurable forward sector is used instead.
 
 ROSA no longer uses ``/map_sources`` for arrival; it approaches toys with motion
 primitives from the relative position reported by ``check_for_toy``. The viewer uses this
@@ -139,6 +146,10 @@ class OccupancyMapper(Node):
         self.declare_parameter("toy_merge_radius", 0.15)    # m
         self.declare_parameter("toy_occupancy_radius", 1)    # cells around toy
         self.declare_parameter("toy_max_count", 500)
+        # Fallback toy-checked sector when an explicit /vision/ask has no
+        # depth-map payload. Valid depth maps mark only cells they observed.
+        self.declare_parameter("toy_check_fallback_range_m", 0.8)
+        self.declare_parameter("toy_check_fallback_half_angle_deg", 30.0)
 
         # Depth-map layer from the latest stereo pair processed by vision.
         self.declare_parameter("use_depth_map", True)
@@ -195,6 +206,10 @@ class OccupancyMapper(Node):
         self.toy_merge = float(self.get_parameter("toy_merge_radius").value)
         self.toy_occupancy_radius = int(self.get_parameter("toy_occupancy_radius").value)
         self.toy_max_count = int(self.get_parameter("toy_max_count").value)
+        self.toy_check_fallback_range = max(0.0, float(
+            self.get_parameter("toy_check_fallback_range_m").value))
+        self.toy_check_fallback_half_angle = math.radians(max(0.0, float(
+            self.get_parameter("toy_check_fallback_half_angle_deg").value)))
         self.use_depth_map = as_bool(self.get_parameter("use_depth_map").value)
         self.depth_pose_tolerance = max(0.0, float(
             self.get_parameter("depth_map_pose_tolerance").value))
@@ -235,6 +250,8 @@ class OccupancyMapper(Node):
         self.map_pub = self.create_publisher(OccupancyGrid, "/map", 10)
         self.sources_pub = self.create_publisher(
             Int8MultiArray, "/map_sources", 10)
+        self.searched_pub = self.create_publisher(
+            Int8MultiArray, "/map_searched", 10)
         self.path_pub = self.create_publisher(Path, "/tracked_path", 10)
         self.toy_pub = self.create_publisher(PoseArray, "/detected_toys", 10)
         self.path = Path()
@@ -305,7 +322,7 @@ class OccupancyMapper(Node):
         mapped = (self.map_state.certain_free_mask
                   | self.map_state.ir_mask | self.map_state.vision_mask
                   | self.map_state.both_mask | self.map_state.depth_mask
-                  | self.map_state.toy_mask
+                  | self.map_state.toy_mask | self.map_state.searched_mask
                   | (self.map_state.vision_free_prob > 0.0))
         self.get_logger().info(
             "Restored %d map cell(s) and %d toy marker(s) from %s (saved %.0f s ago)"
@@ -369,12 +386,17 @@ class OccupancyMapper(Node):
                 return best
         return self.last_pose
 
-    def _apply_depth_map(self, payload):
-        """Fuse one vision depth map into /map and /map_sources."""
+    def _apply_depth_map(self, payload, mark_searched=False):
+        """Fuse one vision depth map into /map and /map_sources.
+
+        Returns the decoded payload, or None when it could not be decoded. A
+        caller that is recording a no-toy check sets ``mark_searched`` so the
+        same rays also flag the observed free space on the display-only layer.
+        """
         decoded = depth_map.decode(payload)
         if decoded is None:
             self.get_logger().warn("Ignored malformed depth map from vision")
-            return
+            return None
         pose = self._pose_for_depth_map(decoded)
         covered = self.map_state.apply_depth_map(
             pose, decoded,
@@ -387,12 +409,14 @@ class OccupancyMapper(Node):
             vision_free_decay_m=(self.vision_free_decay or None),
             depth_hit_confirmations=self.depth_hit_confirmations,
             depth_clear_confirmations=self.depth_clear_confirmations,
+            mark_searched=mark_searched,
         )
         if covered:
             self.get_logger().info(
                 "Updated depth map layer from vision: %d cell(s) in the new "
                 "field of view replaced (hits occupied, clear rays at least "
                 "%.0f%% free)" % (covered, 100.0 * self.vision_free_floor))
+        return decoded
 
     def on_pose(self, msg):
         p = msg.pose.pose.position
@@ -476,23 +500,55 @@ class OccupancyMapper(Node):
         self.obstacle_ahead = bool(msg.data)
         self.ir_seen = True
 
+    def _mark_searched_wedge(self):
+        """Record a no-toy check when no depth map was available to observe."""
+        if self.last_pose is None:
+            return 0
+        marked = self.map_state.mark_searched_wedge(
+            self.last_pose,
+            self.toy_check_fallback_range,
+            self.toy_check_fallback_half_angle,
+        )
+        if marked:
+            self.get_logger().info(
+                "Toy check found nothing; marked %d forward-sector cell(s) on "
+                "/map_searched" % marked)
+        return marked
+
     def on_vision(self, msg):
         try:
             data = json.loads(msg.data)
         except (json.JSONDecodeError, TypeError):
             return
 
+        results = data.get("results")
+        if not isinstance(results, list):
+            results = [data]
+        found = any(
+            isinstance(result, dict) and result.get("target_visible") is True
+            for result in results
+        )
+        # A background depth poll is not a toy check; only an explicit ask for
+        # a target that found nothing records the checked-without-a-toy layer.
+        explicit_check = (
+            str(data.get("source", "")).strip().lower() == "ask"
+            and bool(str(data.get("target", "")).strip())
+        )
+        mark_searched = explicit_check and not found
+
+        decoded = None
         if self.use_depth_map and isinstance(data.get("depth_map"), dict):
-            self._apply_depth_map(data["depth_map"])
+            decoded = self._apply_depth_map(
+                data["depth_map"], mark_searched=mark_searched)
+        if mark_searched and decoded is None:
+            # Depth is disabled or the payload was unusable, so fall back to a
+            # simple forward sector rather than losing the check entirely.
+            self._mark_searched_wedge()
 
         if data.get("depth_only") is True:
             # A background depth refresh carries no toy/obstacle detection.
             # Keep the last detector result until it expires on its own timer.
             return
-
-        results = data.get("results")
-        if not isinstance(results, list):
-            results = [data]
 
         labels = []
         toys = []  # [(bearing_deg, distance_m or None), ...]
@@ -581,6 +637,16 @@ class OccupancyMapper(Node):
         sources_msg.layout.data_offset = 0
         sources_msg.data = self.map_state.compose_sources().flatten().tolist()
         self.sources_pub.publish(sources_msg)
+
+        searched_msg = Int8MultiArray()
+        searched_msg.layout.dim = [
+            MultiArrayDimension(label="height", size=self.h,
+                                stride=self.h * self.w),
+            MultiArrayDimension(label="width", size=self.w, stride=self.w),
+        ]
+        searched_msg.layout.data_offset = 0
+        searched_msg.data = self.map_state.compose_searched().flatten().tolist()
+        self.searched_pub.publish(searched_msg)
 
         self.path_pub.publish(self.path)
 

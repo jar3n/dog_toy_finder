@@ -1,14 +1,12 @@
-"""ROSA's six agent-facing tools for the Dog Toy Finder.
+"""ROSA's agent-facing tools for the Dog Toy Finder.
 
 The agent sees ``forward``, ``reverse``, ``turn_left``, ``turn_right``,
-``check_for_toy``, and ``find_farthest_frontier``. Every movement is made with
-the four motion primitives; ``check_for_toy`` is information only, asking vision
-once from the current heading and reporting where the toy is relative to the
-robot without turning or driving. ``find_farthest_frontier`` reports the
-farthest frontier target from one ``/map`` snapshot without moving, keeps
-returning that same target while the map changes until the robot reaches it,
-and publishes its world coordinate on ``/frontier_target`` for the map viewer.
-Vision interpretation and hidden frontier state stay behind the tools.
+``check_for_toy``, ``scan``, and ``find_open_space``. Every movement is made
+with the four motion primitives; ``check_for_toy`` is information only, asking
+vision once from the current heading and reporting where the toy is relative to
+the robot without turning or driving. ``find_open_space`` reports a nearby
+large, depth-observed, mostly-free area without moving. Vision interpretation
+stays behind the tools.
 Every argument is validated, every move is approved by default, and each move
 reports what the fused EKF estimate measured and tells the agent when the IR
 safety rule fired. ROS 2 publishing and spinning live in ``robot.py``; this file
@@ -25,14 +23,15 @@ from dog_toy_finder_motion.mover import local_change
 from dog_toy_finder_motion.transforms import distance_and_bearing, wrap_angle
 
 from . import navigation
+from .navigation import depth_observed_free_target, toy_blocked_by_obstacle
 from .robot import get_robot
 from .vision import get_vision
 from .vision_tools import MAX_TARGET_LEN, close_vision, visible_toy
 
 MAX_DISTANCE = 2.0        # m per forward primitive
 MAX_TURN_DEGREES = 180.0  # deg per turn primitive
-FRONTIER_MIN_DISTANCE = 0.35  # m: do not explore back into the current cell
-FRONTIER_REACHED_M = 0.20     # m: choose a new snapshot once this close
+OPEN_SPACE_MIN_DISTANCE = 0.25  # m: avoid suggesting the current cell
+OPEN_SPACE_MAX_DISTANCE = 1.5   # m: prefer nearby open space
 LEG_TOLERANCE = 0.05      # m / deg: skip negligible primitive steps
 APPROVAL_ENV = "ROSA_REQUIRE_APPROVAL"
 REQUIRE_APPROVAL = os.environ.get(APPROVAL_ENV, "1").strip().lower() not in (
@@ -43,10 +42,7 @@ REQUIRE_APPROVAL = os.environ.get(APPROVAL_ENV, "1").strip().lower() not in (
 )
 
 # Hidden behind the tools: the agent never sees or edits this state directly.
-_TOOL_STATE = {
-    "explorations": 0,  # frontier snapshots selected so far
-    "frontier": None,   # fixed world target chosen from one /map snapshot
-}
+_TOOL_STATE = {}
 
 
 def _number(text):
@@ -202,6 +198,10 @@ def reverse(meters: str) -> str:
     robot, error = _ready_or_error()
     if error is not None:
         return error
+
+    distance = _number(meters)
+    if distance is not None and distance >= 0.4:
+        return "Invalid reverse: max distance is 0.4 meters. The robot did not move."
     return _drive_step(robot, "reverse", meters)
 
 
@@ -265,138 +265,6 @@ def _command_text(commands):
     return ", ".join(parts) or "none"
 
 
-def _grid_version(robot):
-    """Return the /map message count when the robot session exposes one."""
-    getter = getattr(robot, "grid_version", None)
-    if getter is None:
-        return None
-    try:
-        return int(getter())
-    except (TypeError, ValueError):
-        return None
-
-
-def _frontier_is_stale(robot, snapshot):
-    """True when the saved target is reached or now definitely occupied."""
-    pose = robot.pose()
-    if pose is None:
-        return True
-    if math.hypot(pose[0] - snapshot["x"], pose[1] - snapshot["y"]) <= (
-            FRONTIER_REACHED_M):
-        return True
-    grid = robot.grid() if hasattr(robot, "grid") else None
-    meta = navigation._meta(grid)
-    if meta is None:
-        return False
-    cell = navigation.world_to_cell(grid, snapshot["x"], snapshot["y"])
-    if cell is None:
-        return True
-    value = navigation._value(grid, cell[0], cell[1], meta)
-    return value is not None and value >= navigation.DEFINITE_OCCUPIED
-
-
-def _show_frontier(robot, snapshot) -> None:
-    """Publish the saved target for the map viewer, or clear it with no target."""
-    publish = getattr(robot, "publish_frontier", None)
-    if publish is None:
-        return
-    if snapshot is None:
-        publish(None, None)
-    else:
-        publish(snapshot["x"], snapshot["y"])
-
-
-def _frontier_snapshot(robot):
-    """Return the saved frontier, choosing one new /map snapshot when needed."""
-    snapshot = _TOOL_STATE["frontier"]
-    if snapshot is not None and not _frontier_is_stale(robot, snapshot):
-        return snapshot, False
-
-    grid = robot.grid() if hasattr(robot, "grid") else None
-    if grid is None:
-        return None, False
-    target = navigation.farthest_frontier(
-        grid, robot.pose(), min_distance=FRONTIER_MIN_DISTANCE
-    )
-    if target is None:
-        return None, False
-    snapshot = {
-        "x": target["goal"][0],
-        "y": target["goal"][1],
-        "row": target["row"],
-        "col": target["col"],
-        "grid_version": _grid_version(robot),
-    }
-    _TOOL_STATE["frontier"] = snapshot
-    _TOOL_STATE["explorations"] += 1
-    return snapshot, True
-
-
-@tool
-def find_farthest_frontier() -> str:
-    """Report the farthest fixed /map frontier target without moving.
-
-    The first call records the footprint-safe boundary point farthest from the
-    robot in the current /map snapshot. Later calls keep returning that same
-    world point even if the live map or its farthest frontier changes, so the
-    robot continues to the frontier it started toward. A new target is chosen
-    only after the robot reaches the saved point or the point becomes definitely
-    occupied. The selected world coordinate is published on /frontier_target so
-    the map viewer can display it. No motor command is issued: use turn_left,
-    turn_right, and forward to reach the frontier, then call
-    check_for_toy(target) again.
-    """
-    robot, error = _ready_or_error()
-    if error is not None:
-        return error
-    pose = robot.pose()
-    if pose is None:
-        return "The fused estimate is unavailable, so no frontier was chosen."
-
-    snapshot, fresh = _frontier_snapshot(robot)
-    if snapshot is None:
-        _show_frontier(robot, None)
-        if (robot.grid() if hasattr(robot, "grid") else None) is None:
-            return (
-                "No /map occupancy grid was available, so no frontier could "
-                "be found. The robot did not move."
-            )
-        return (
-            "No frontier was available on /map. The robot did not move."
-        )
-    _show_frontier(robot, snapshot)
-
-    distance, bearing = distance_and_bearing(
-        pose, snapshot["x"], snapshot["y"]
-    )
-    side = "left" if bearing >= 0.0 else "right"
-    commands = _leg_commands(distance, bearing)
-    if fresh:
-        lead = (
-            "Farthest frontier at world (%.2f, %.2f), map cell (row %d, "
-            "col %d): %.2f m away, %.1f deg %s of the current heading. "
-            "Recorded this target from the /map snapshot now; later map "
-            "changes will not move it."
-            % (snapshot["x"], snapshot["y"], snapshot["row"],
-               snapshot["col"], distance, abs(math.degrees(bearing)), side)
-        )
-    else:
-        lead = (
-            "Continuing to the saved farthest-frontier snapshot at world "
-            "(%.2f, %.2f), map cell (row %d, col %d): %.2f m away, %.1f deg "
-            "%s of the current heading. The target stays fixed even if the "
-            "live frontier changes."
-            % (snapshot["x"], snapshot["y"], snapshot["row"],
-               snapshot["col"], distance, abs(math.degrees(bearing)), side)
-        )
-    return (
-        "%s Suggested primitives: %s. The robot did not move; use turn_left, "
-        "turn_right, and forward to get there, then check_for_toy(target) "
-        "again."
-        % (lead, _command_text(commands))
-    )
-
-
 @tool
 def check_for_toy(target: str = "") -> str:
     """Check the current view for the named toy without moving the robot.
@@ -416,6 +284,88 @@ def check_for_toy(target: str = "") -> str:
     if error is not None:
         return error
     pose = robot.pose()
+
+    # Skip toy checks when the forward IR sensor sees a close obstacle.
+    ir_obstacle = False
+    try:
+        ir_obstacle = bool(robot.mover.obstacle_ahead())
+    except Exception:
+        ir_obstacle = False
+    if ir_obstacle:
+        known = []
+        try:
+            known = list(robot.known_toys())
+        except Exception:
+            known = []
+        grid = None
+        sources = None
+        try:
+            grid = robot.grid()
+        except Exception:
+            grid = None
+        try:
+            sources = robot.sources()
+        except Exception:
+            sources = None
+
+        if not known:
+            target_suggestion = None
+            if grid is not None and pose is not None and sources is not None:
+                target_suggestion = depth_observed_free_target(grid, sources, pose)
+            if target_suggestion is not None:
+                dist = target_suggestion["distance_m"]
+                bearing = target_suggestion["bearing_rad"]
+                side = "left" if bearing >= 0.0 else "right"
+                cmds = _leg_commands(dist, bearing)
+                # Prefer turns; only suggest reverse if facing directly into obstacle and no turn helps
+                turn_cmds = [c for c in cmds if c[0] in ("turn_left", "turn_right")]
+                if not turn_cmds and cmds:
+                    turn_cmds = cmds  # fallback
+                return (
+                    "Toy check for '%s' skipped: forward IR sensor reports an "
+                    "obstacle ahead and there is no saved toy location yet. The "
+                    "robot did not move. Recommended: turn to face a depth-observed "
+                    "mostly-free area at world (%.2f, %.2f), %.2f m away, %.1f deg %s. "
+                    "Suggested primitives (prefer turns; reverse only as last resort): %s. "
+                    "Call check_for_toy('%s') after moving."
+                    % (toy, target_suggestion["goal"][0], target_suggestion["goal"][1],
+                       dist, abs(math.degrees(bearing)), side,
+                       _command_text(turn_cmds), toy)
+                )
+            return (
+                "Toy check for '%s' skipped: forward IR sensor reports an "
+                "obstacle ahead and there is no saved toy location yet. The "
+                "robot did not move. Turn with turn_left or turn_right to face "
+                "open depth-observed space; use reverse only as a last resort. "
+                "Then call check_for_toy('%s') again." % (toy, toy)
+            )
+
+        removed = None
+        for tx, ty in known:
+            if grid is not None and pose is not None and toy_blocked_by_obstacle(grid, pose, (tx, ty)):
+                try:
+                    robot.remove_impossible_toy(tx, ty)
+                except Exception:
+                    pass
+                removed = (tx, ty)
+                break
+        if removed is not None:
+            return (
+                "Toy check for '%s' skipped: forward IR sensor reports an "
+                "obstacle ahead and the last known toy location (%.2f, %.2f) "
+                "appears behind an obstacle on the map, so that saved location "
+                "was removed as impossible. The robot did not move. Turn with "
+                "turn_left or turn_right to face open depth-observed space; use "
+                "reverse only as a last resort. Then call check_for_toy('%s') "
+                "again." % (toy, removed[0], removed[1], toy)
+            )
+        return (
+            "Toy check for '%s' skipped: forward IR sensor reports an obstacle "
+            "ahead. The robot did not move. Turn with turn_left or turn_right "
+            "to look around the obstacle; use reverse only as a last resort. "
+            "Then call check_for_toy('%s') again." % (toy, toy)
+        )
+
     result = get_vision().ask(toy)
     if result is None or result.get("error"):
         return (
@@ -428,8 +378,9 @@ def check_for_toy(target: str = "") -> str:
         return (
             "Toy check for '%s' from the current heading: no toy visible. The "
             "robot did not move. Turn with turn_left or turn_right and call "
-            "check_for_toy('%s') again, or call find_farthest_frontier() to "
-            "explore." % (toy, toy)
+            "check_for_toy('%s') again, call scan('%s'), or call "
+            "find_open_space() to move to a large depth-observed open area."
+            % (toy, toy, toy)
         )
 
     distance = found["distance_m"]
@@ -450,12 +401,117 @@ def check_for_toy(target: str = "") -> str:
     return text
 
 
+@tool
+def find_open_space() -> str:
+    """Report a nearby large, depth-observed, mostly-free area without moving.
+
+    Uses the current /map and /map_sources to pick a nearby location that has
+    depth/vision free-space evidence and low occupancy. It does not move the
+    robot; it only reports the target's relative bearing/distance and suggested
+    turn/forward primitives. Prefer this when the robot needs somewhere open to
+    look around, instead of driving toward unknown frontiers.
+    """
+    robot, error = _ready_or_error()
+    if error is not None:
+        return error
+    pose = robot.pose()
+    if pose is None:
+        return "The fused estimate is unavailable, so no open space was chosen."
+    grid = None
+    sources = None
+    try:
+        grid = robot.grid()
+    except Exception:
+        grid = None
+    try:
+        sources = robot.sources()
+    except Exception:
+        sources = None
+    if grid is None or sources is None:
+        return (
+            "No /map or /map_sources data is available, so no depth-observed "
+            "open space could be found. The robot did not move."
+        )
+
+    target = depth_observed_free_target(
+        grid, sources, pose,
+        min_distance=OPEN_SPACE_MIN_DISTANCE,
+        max_distance=OPEN_SPACE_MAX_DISTANCE,
+    )
+    if target is None:
+        return (
+            "No nearby depth-observed, mostly-free open space was found. The "
+            "robot did not move. Try turning in place and scanning again."
+        )
+
+    dist = target["distance_m"]
+    bearing = target["bearing_rad"]
+    side = "left" if bearing >= 0.0 else "right"
+    commands = _leg_commands(dist, bearing)
+    turn_cmds = [c for c in commands if c[0] in ("turn_left", "turn_right")]
+    if not turn_cmds and commands:
+        turn_cmds = commands
+    return (
+        "Depth-observed open space at world (%.2f, %.2f), map cell (row %d, "
+        "col %d): %.2f m away, %.1f deg %s of the current heading. "
+        "Suggested primitives (prefer turns; reverse only as last resort): %s. "
+        "The robot did not move; use turn_left/turn_right and forward to get "
+        "there, then call scan(target) or check_for_toy(target)."
+        % (target["goal"][0], target["goal"][1], target["row"], target["col"],
+           dist, abs(math.degrees(bearing)), side, _command_text(turn_cmds))
+    )
+
+
+@tool
+def scan(target: str = "") -> str:
+    """Spin in place and check for the toy at several headings.
+
+    This tool performs a 360-degree scan by turning in place in 45-degree
+    steps and calling check_for_toy at each heading. It stops early if the
+    toy is found. It does not drive forward or reverse except the in-place
+    turns. Use it when the toy may be nearby but not in the current view.
+
+    target: toy description, e.g. 'green ball'. When omitted, uses configured
+    default target.
+    """
+    toy = str(target).strip()[:MAX_TARGET_LEN] or _default_target()
+    robot, error = _ready_or_error()
+    if error is not None:
+        return error
+
+    step_deg = 45.0
+    steps = 8
+    sightings = []
+    for i in range(steps):
+        # Check current heading first.
+        out = check_for_toy(toy)
+        if "visible. Relative to the robot" in out and "skipped" not in out.lower():
+            return (
+                "Scan found target during 360-degree check. %s" % out
+            )
+        # Don't spin further after last check; we already checked all headings.
+        if i == steps - 1:
+            break
+        turn_out = turn_right(str(int(step_deg)))
+        if "Invalid turn_right" in turn_out or "declined" in turn_out.lower() or "did not move" in turn_out:
+            return (
+                "Scan stopped after %d heading(s): %s" % (i + 1, turn_out)
+            )
+    return (
+        "Scan complete: checked %d headings over 360 degrees for '%s' but did "
+        "not see it. The robot did not drive forward/reverse during scan. "
+        "Call find_open_space() to move to a nearby large depth-observed "
+        "mostly-free area, then scan/check again." % (steps, toy)
+    )
+
+
 __all__ = [
     "forward",
     "reverse",
     "turn_left",
     "turn_right",
     "check_for_toy",
-    "find_farthest_frontier",
+    "scan",
+    "find_open_space",
     "close_vision",
 ]

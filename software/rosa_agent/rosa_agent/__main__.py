@@ -98,6 +98,13 @@ def run_single(model, output_csv, run_id, ground_truth):
             if error:
                 get_robot().mover.stop()
                 print("ROSA error: %s. The robot was stopped." % error)
+                # Some ROSA/LangChain errors (e.g. max iterations) can leave the
+                # agent instance in a bad state. Rebuild so the next prompt works.
+                try:
+                    agent = build_agent(model=model, streaming=True)
+                    print("ROSA agent was reset; you can enter a new prompt.")
+                except Exception as rebuild_error:
+                    print("Failed to reset ROSA agent: %s" % rebuild_error)
             else:
                 print("ROSA> %s" % reply)
             _record(output_csv, run_id, chosen, request, reply, elapsed, calls,

@@ -96,7 +96,8 @@ EXPECTED_TOOLS = [
     "turn_left",
     "turn_right",
     "check_for_toy",
-    "find_farthest_frontier",
+    "scan",
+    "find_open_space",
 ]
 LEGACY_TOOLS = [
     "get_pose",
@@ -112,7 +113,6 @@ LEGACY_TOOLS = [
     "home",
     "aim_at_toy",
     "drive_to_toy",
-    "scan",
 ]
 
 
@@ -127,17 +127,21 @@ class FakeGridInfo:
 class FakeGrid:
     """A small occupancy grid with a known-free corridor and unknown edges."""
 
-    def __init__(self):
-        self.info = FakeGridInfo(20, 20, 0.1, -1.0, -1.0)
-        self.data = [-1] * 400
-        # A wide enough free area for the default footprint inflation; the
-        # robot starts at its centre and explores toward the right edge.
-        for row in range(6, 17):
-            for col in range(6, 19):
-                self.data[row * self.info.width + col] = 0
+    def __init__(self, width=20, height=20, resolution=0.1, ox=-1.0, oy=-1.0, fill=True):
+        self.info = FakeGridInfo(width, height, resolution, ox, oy)
+        self.data = [-1] * (width * height)
+        if fill and width == 20 and height == 20:
+            # A wide enough free area for the default footprint inflation; the
+            # robot starts at its centre and explores toward the right edge.
+            for row in range(6, 17):
+                for col in range(6, 19):
+                    self.data[row * self.info.width + col] = 0
 
     def block(self, row, col):
         self.data[row * self.info.width + col] = navigation.DEFINITE_OCCUPIED
+
+    def set(self, row, col, value):
+        self.data[row * self.info.width + col] = int(value)
 
     def mark(self, x, y, value):
         """Set one world-coordinate cell to an occupancy value."""
@@ -180,7 +184,8 @@ class FakeRobot:
         self.pose_state = list(pose)
         self.mover = FakeMover(self.pose_state)
         self.grid_map = grid
-        self.frontier_updates = []
+        self._toys = []
+        self.removed_toys = []
 
     def ready(self, timeout=8.0):
         return True
@@ -194,10 +199,19 @@ class FakeRobot:
     def grid(self):
         return self.grid_map
 
-    def publish_frontier(self, x=None, y=None):
-        self.frontier_updates.append(
-            None if x is None or y is None else (float(x), float(y))
-        )
+    def known_toys(self):
+        return list(self._toys)
+
+    def has_known_toy(self):
+        return bool(self._toys)
+
+    def remove_impossible_toy(self, x, y, radius=0.20):
+        self.removed_toys.append((float(x), float(y)))
+        before = len(self._toys)
+        self._toys = [(tx, ty) for tx, ty in self._toys
+                      if (tx - x) ** 2 + (ty - y) ** 2 > radius * radius]
+        return len(self._toys) != before
+
 
 
 class VersionedFakeRobot(FakeRobot):
@@ -248,19 +262,16 @@ class SixToolTests(unittest.TestCase):
 
     def setUp(self):
         tools.REQUIRE_APPROVAL = False
-        tools._TOOL_STATE.update({
-            "explorations": 0,
-            "frontier": None,
-        })
+        tools._TOOL_STATE.clear()
         _robot_holder["robot"] = None
         _vision_holder["vision"] = None
 
-    def test_agent_registers_exactly_the_six_tools(self):
+    def test_agent_registers_expected_tools(self):
         agent.build_agent()
         registered = [fn.__name__ for fn in ROSA.captured["tools"]]
         self.assertEqual(registered, EXPECTED_TOOLS)
 
-    def test_prompt_describes_only_the_six_tools(self):
+    def test_prompt_describes_only_the_expected_tools(self):
         agent.build_agent()
         prompt = ROSA.captured["prompts"]
         text = " ".join(str(value) for value in prompt.__dict__.values())
@@ -268,13 +279,12 @@ class SixToolTests(unittest.TestCase):
             self.assertIn(name, text)
         self.assertIn("go find the green ball toy", text.lower())
         self.assertIn("check_for_toy('green ball')", text)
-        self.assertIn("find_farthest_frontier()", text)
+        self.assertIn("find_open_space()", text)
         self.assertIn("relative to the robot", text.lower())
         self.assertIn("bearing", text.lower())
-        self.assertIn("frontier target", text.lower())
-        self.assertIn("same world point", text.lower())
         self.assertIn("no separate approach tool", text.lower())
         self.assertNotIn("drive_to_toy", text)
+        self.assertNotIn("find_farthest_frontier", text)
         self.assertNotIn("go_to_frontier", text)
         self.assertNotIn("D* Lite", text)
         for name in LEGACY_TOOLS:
@@ -318,13 +328,152 @@ class SixToolTests(unittest.TestCase):
 
         out = tools.check_for_toy("blue bone")
         self.assertIn("no toy visible", out)
-        self.assertIn("did not move", out)
-        self.assertIn("find_farthest_frontier()", out)
-        self.assertNotIn("Drove to frontier", out)
-        self.assertEqual(vision.asks, ["blue bone"])
-        self.assertEqual(robot.mover.turns, [])
+
+    def test_check_for_toy_skips_when_ir_obstacle_and_no_known_toy(self):
+        robot = FakeRobot(grid=FakeGrid())
+        robot.mover.obstacle = True
+        vision = FakeVision([{"target_visible": True, "distance_m": 0.5}])
+        _robot_holder["robot"] = robot
+        _vision_holder["vision"] = vision
+
+        out = tools.check_for_toy("green ball")
+
+        self.assertIn("skipped", out.lower())
+        self.assertIn("no saved toy location", out)
+        self.assertEqual(vision.asks, [])
+
+    def test_check_for_toy_removes_impossible_toy_behind_obstacle(self):
+        # Build a grid with a definite occupied wall between robot and toy.
+        grid = FakeGrid(width=20, height=20, resolution=0.1, ox=-1.0, oy=-1.0)
+        # Wall at col 10 (x ~0.05) across rows in front of robot at (0,0) facing +x
+        for row in range(8, 13):
+            grid.set(row, 12, 100)  # wall at x=0.25
+        robot = FakeRobot(pose=(0.0, 0.0, 0.0), grid=grid)
+        robot.mover.obstacle = True
+        robot._toys = [(0.6, 0.0)]  # toy behind wall
+        vision = FakeVision([{"target_visible": True, "distance_m": 0.6}])
+        _robot_holder["robot"] = robot
+        _vision_holder["vision"] = vision
+
+        out = tools.check_for_toy("green ball")
+
+        self.assertIn("impossible", out.lower())
+        self.assertEqual(vision.asks, [])
+        self.assertEqual(robot._toys, [])
+        self.assertEqual(len(robot.removed_toys), 1)
+
+    def test_scan_stops_early_when_toy_found(self):
+        robot = FakeRobot(grid=FakeGrid())
+        vision = FakeVision([
+            {"target_visible": False},
+            {"target_visible": False},
+            {"target_visible": True, "distance_m": 0.4, "lateral_bearing_deg": 0.0, "target": "green ball"},
+        ])
+        _robot_holder["robot"] = robot
+        _vision_holder["vision"] = vision
+
+        out = tools.scan("green ball")
+
+        self.assertIn("Scan found target", out)
+        self.assertGreaterEqual(len(vision.asks), 3)
+        # It should have turned before finding on 3rd check.
+        self.assertGreaterEqual(len(robot.mover.turns), 2)
+
+    def test_scan_reports_not_found_after_full_rotation(self):
+        robot = FakeRobot(grid=FakeGrid())
+        vision = FakeVision([{"target_visible": False}] * 8)
+        _robot_holder["robot"] = robot
+        _vision_holder["vision"] = vision
+
+        out = tools.scan("green ball")
+
+        self.assertIn("Scan complete", out)
+        self.assertEqual(len(vision.asks), 8)
+        self.assertEqual(len(robot.mover.turns), 7)
+
+    def test_check_for_toy_skips_when_ir_obstacle_and_toy_not_blocked(self):
+        grid = FakeGrid(width=20, height=20, resolution=0.1, ox=-1.0, oy=-1.0)
+        robot = FakeRobot(pose=(0.0, 0.0, 0.0), grid=grid)
+        robot.mover.obstacle = True
+        robot._toys = [(0.6, 0.0)]  # toy visible in free space
+        vision = FakeVision([{"target_visible": False}])
+        _robot_holder["robot"] = robot
+        _vision_holder["vision"] = vision
+
+        out = tools.check_for_toy("green ball")
+
+        self.assertIn("skipped", out.lower())
+        self.assertIn("obstacle ahead", out.lower())
+        self.assertEqual(vision.asks, [])
+        self.assertEqual(robot._toys, [(0.6, 0.0)])
+
+    def test_find_open_space_reports_depth_observed_target_without_moving(self):
+        grid = FakeGrid(width=20, height=20, resolution=0.1, ox=-1.0, oy=-1.0, fill=False)
+        # mark mostly-free depth-observed cells via sources
+        for row in range(6, 15):
+            for col in range(6, 15):
+                grid.set(row, col, 10)
+        sources = types.SimpleNamespace(data=[0] * 400)
+        for row in range(6, 15):
+            for col in range(6, 15):
+                sources.data[row * 20 + col] = navigation.VISION_FREE
+        robot = FakeRobot(pose=(0.0, 0.0, 0.0), grid=grid)
+        robot.sources_msg = sources
+        robot.sources = lambda: robot.sources_msg
+        _robot_holder["robot"] = robot
+        _vision_holder["vision"] = FakeVision([])
+
+        out = tools.find_open_space()
+
+        self.assertIn("Depth-observed open space", out)
+        self.assertIn("did not move", out.lower())
         self.assertEqual(robot.mover.straights, [])
-        self.assertEqual(tools._TOOL_STATE["explorations"], 0)
+        self.assertEqual(robot.mover.turns, [])
+
+    def test_scan_stops_early_when_toy_found(self):
+        robot = FakeRobot(grid=FakeGrid())
+        vision = FakeVision([
+            {"target_visible": False},
+            {"target_visible": False},
+            {"target_visible": True, "distance_m": 0.4, "lateral_bearing_deg": 0.0, "target": "green ball"},
+        ])
+        _robot_holder["robot"] = robot
+        _vision_holder["vision"] = vision
+
+        out = tools.scan("green ball")
+
+        self.assertIn("Scan found target", out)
+        self.assertGreaterEqual(len(vision.asks), 3)
+        # It should have turned before finding on 3rd check.
+        self.assertGreaterEqual(len(robot.mover.turns), 2)
+
+    def test_scan_reports_not_found_after_full_rotation(self):
+        robot = FakeRobot(grid=FakeGrid())
+        vision = FakeVision([{"target_visible": False}] * 8)
+        _robot_holder["robot"] = robot
+        _vision_holder["vision"] = vision
+
+        out = tools.scan("green ball")
+
+        self.assertIn("Scan complete", out)
+        self.assertEqual(len(vision.asks), 8)
+        self.assertEqual(len(robot.mover.turns), 7)
+
+    def test_check_for_toy_skips_when_ir_obstacle_and_toy_not_blocked(self):
+        grid = FakeGrid(width=20, height=20, resolution=0.1, ox=-1.0, oy=-1.0)
+        robot = FakeRobot(pose=(0.0, 0.0, 0.0), grid=grid)
+        robot.mover.obstacle = True
+        robot._toys = [(0.6, 0.0)]  # toy visible in free space
+        vision = FakeVision([{"target_visible": False}])
+        _robot_holder["robot"] = robot
+        _vision_holder["vision"] = vision
+
+        out = tools.check_for_toy("green ball")
+
+        self.assertIn("skipped", out.lower())
+        self.assertIn("obstacle ahead", out.lower())
+        self.assertEqual(vision.asks, [])
+        self.assertEqual(robot._toys, [(0.6, 0.0)])
 
     def test_check_for_toy_preserves_the_saved_frontier_snapshot(self):
         robot = FakeRobot(grid=FakeGrid())

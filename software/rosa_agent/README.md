@@ -12,7 +12,7 @@ the model, prompts, and tools can change without touching the control stack.
 | `rosa_agent/prompts.py` | robot persona, capabilities, and safety instructions |
 | `rosa_agent/robot.py` | owns the rclpy node, spins it on a background thread, and caches `/map` |
 | `rosa_agent/navigation.py` | pure-Python frontier detection, probabilistic occupancy scoring, and footprint inflation |
-| `rosa_agent/tools.py` | six agent-facing tools: forward, reverse, turn_left, turn_right, check_for_toy, find_farthest_frontier |
+| `rosa_agent/tools.py` | agent-facing tools: forward, reverse, turn_left, turn_right, check_for_toy, find_farthest_frontier, scan |
 | `rosa_agent/trial_log.py` | writes planning comparison rows to the shared trial CSV |
 | `rosa_agent/__main__.py` | interactive command-line loop |
 | `tests/test_agent_tools.py` | pure-Python tool, prompt, and search-behaviour tests |
@@ -51,7 +51,7 @@ green ball toy.” ROSA extracts that description and calls `check_for_toy(targe
    orange crosshair in the browser map.
 
 The mapper builds `/map` from odometry, IR, and vision while this happens. Only
-the six tools above are visible to the model; localization, mapping, and
+the agent-facing tools above are visible to the model; localization, mapping, and
 frontier selection stay behind them. The four primitives are the only motion
 interface; `check_for_toy` is information only, and `find_farthest_frontier`
 never moves.

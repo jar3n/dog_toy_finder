@@ -295,7 +295,7 @@ cd /workspace
 
 ### 5.1 LLM (ROSA) agent
 
-ROSA has exactly six tools: `forward`, `reverse`, `turn_left`, `turn_right`,
+ROSA has these tools: `forward`, `reverse`, `turn_left`, `turn_right`, `check_for_toy`, `find_farthest_frontier`, `scan`.
 `check_for_toy`, and `find_farthest_frontier`. The four primitive tools are the
 only way the robot drives. For a find task the model extracts the named toy from
 the prompt and calls `check_for_toy(target)`, which asks vision once from the

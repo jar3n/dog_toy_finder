@@ -102,3 +102,8 @@ button.secondary:hover {
   background: #22bb66;
   border-radius: 2px;
 }
+
+.swatch.searched {
+  background: rgba(255, 140, 0, 0.38);
+  border: 1px solid #ff8c00;
+}

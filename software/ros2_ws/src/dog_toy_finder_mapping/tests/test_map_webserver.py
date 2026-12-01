@@ -134,6 +134,10 @@ class MapWebServerTests(unittest.TestCase):
         topics = [topic for _, topic, _ in self.node.subscriptions]
         self.assertIn("/map_sources", topics)
 
+    def test_subscribes_to_map_searched(self):
+        topics = [topic for _, topic, _ in self.node.subscriptions]
+        self.assertIn("/map_searched", topics)
+
     def test_subscribes_to_frontier_target(self):
         topics = [topic for _, topic, _ in self.node.subscriptions]
         self.assertIn("/frontier_target", topics)
@@ -167,6 +171,23 @@ class MapWebServerTests(unittest.TestCase):
         data[0] = 65
         self.node.on_sources(types.SimpleNamespace(data=data))
         _, payload = self._get("/sources.json")
+        self.assertFalse(payload["waiting"])
+        self.assertEqual(payload["version"], 1)
+        self.assertEqual(payload["data"], data)
+
+    def test_searched_json_falls_back_to_zeros(self):
+        handler, payload = self._get("/searched.json")
+        self.assertEqual(handler.status, 200)
+        self.assertTrue(payload["waiting"])
+        self.assertEqual(payload["version"], 0)
+        self.assertEqual(payload["data"],
+                         [0] * (PARAMETERS["width"] * PARAMETERS["height"]))
+
+    def test_searched_json_serves_latest_message(self):
+        data = [0] * (PARAMETERS["width"] * PARAMETERS["height"])
+        data[3] = 1
+        self.node.on_searched(types.SimpleNamespace(data=data))
+        _, payload = self._get("/searched.json")
         self.assertFalse(payload["waiting"])
         self.assertEqual(payload["version"], 1)
         self.assertEqual(payload["data"], data)
