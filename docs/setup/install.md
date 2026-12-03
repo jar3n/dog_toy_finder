@@ -118,25 +118,63 @@ On the host:
 
 ```bash
 cd docker
-docker compose up -d micro_ros_agent
-docker compose run --rm ros2
+docker compose up -d micro_ros_agent ros2
 ```
+When you open a new terminal window, run the following commands:
 
-Inside the container:
+(Only run colcon build in the first terminal)
 
 ```bash
-cd /workspace/software/ros2_ws
+docker exec -it -u dockeruser ros2 bash
+cd software/ros2_ws/
 colcon build --symlink-install
 source install/setup.bash
-
-# one command for everything:
-/workspace/scripts/launch_all.sh
-# same, plus a keyboard manual-drive window (W/A/S/D):
-/workspace/scripts/launch_all.sh --manual
-# stop everything: Ctrl+C in the launch_all.sh terminal
 ```
 
-Or run components individually (see [full_system_test.md](full_system_test.md)).
+The vision models run on the host machine not in the docker. The data from them is served over HTTP to the docker image using the services in the host vision directory. Run the following command before starting the vision node on the host.
+
+```bash
+cd scripts/
+./start_host_vision_services.sh
+```
+
+(the following commands are all run in the ros2 docker container)
+
+Open a terminal and run the bring up to load odometry and system health tracking:
+
+```bash
+ros2 launch dog_toy_finder_bringup robot.launch.py
+```
+
+Open a terminal and launch the stereo vision to capture and process stereo pairs:
+
+```bash
+ros2 launch dog_toy_finder_vision stereo_vision.launch.py
+```
+
+Open a terminal and launch the mapping to enable robot state tracking:
+
+```bash
+ros2 launch dog_toy_finder_mapping mapping.launch.py
+```
+
+Open a terminal and run the map webserver to visualize the occupancy map:
+
+(the map is persistent so to clear the map on reruns append ```reset_map:=true``` to the following command)
+
+```bash
+ros2 run dog_toy_finder_mapping map_webserver
+```
+
+Open a terminal and run the ROSA agent to command the robot with natural language. The model uses Ollama to run it so make sure that is installed along with the model you want to use:
+
+(default model is qwen3.5:4b)
+
+```bash
+cd software/
+python3 -m rosa_agent
+```
+
 
 ## 8. First-run checks
 
