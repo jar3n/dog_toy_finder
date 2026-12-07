@@ -2,12 +2,11 @@
 
 Subscribes to /map (nav_msgs/OccupancyGrid), /map_sources
 (std_msgs/Int8MultiArray), /map_searched (std_msgs/Int8MultiArray),
-/tracked_path (nav_msgs/Path), /detected_toys (geometry_msgs/PoseArray),
-/frontier_target (geometry_msgs/PoseArray), and /odometry/filtered
-(nav_msgs/Odometry), then serves a self-refreshing page on port 8765. The page
-draws the occupancy probability ramp, obstacle provenance colours, the
-toy-checked layer as an orange tint, travelled path, toy markers, the farthest
-frontier target chosen by ROSA, and the robot's current position and heading. The page itself lives in
+/tracked_path (nav_msgs/Path), /detected_toys (geometry_msgs/PoseArray), and
+/odometry/filtered (nav_msgs/Odometry), then serves a self-refreshing page on
+port 8765. The page draws the occupancy probability ramp, obstacle provenance
+colours, the toy-checked layer as an orange tint, travelled path, toy markers,
+and the robot's current position and heading. The page itself lives in
 `web/` (HTML, CSS, and JavaScript) and uses Canvas2D only, with no WebGL,
 Three.js, or third-party JavaScript dependency. Python only serves the map data
 and files.
@@ -94,7 +93,6 @@ class MapWebServer(Node):
         self._searched_version = 0
         self._path = None
         self._toys = None
-        self._frontier = None
         self._robot = None
 
         self.create_subscription(OccupancyGrid, "/map", self.on_map,
@@ -106,8 +104,6 @@ class MapWebServer(Node):
         self.create_subscription(Path, "/tracked_path", self.on_path,
                                  qos_profile_sensor_data)
         self.create_subscription(PoseArray, "/detected_toys", self.on_toys,
-                                 qos_profile_sensor_data)
-        self.create_subscription(PoseArray, "/frontier_target", self.on_frontier,
                                  qos_profile_sensor_data)
         self.create_subscription(Odometry, "/odometry/filtered", self.on_robot,
                                  qos_profile_sensor_data)
@@ -199,13 +195,6 @@ class MapWebServer(Node):
                         data = node._toys
                     if data is None:
                         data = {"toys": []}
-                    self._send(200, json.dumps(data).encode("utf-8"),
-                               "application/json")
-                elif path == "/frontier.json":
-                    with node._lock:
-                        data = node._frontier
-                    if data is None:
-                        data = {"frontier": None}
                     self._send(200, json.dumps(data).encode("utf-8"),
                                "application/json")
                 elif path == "/robot.json":
@@ -307,15 +296,6 @@ class MapWebServer(Node):
             toys.append({"x": pose.position.x, "y": pose.position.y})
         with self._lock:
             self._toys = {"toys": toys}
-
-    def on_frontier(self, msg):
-        """Store ROSA's chosen farthest-frontier coordinate, or clear it."""
-        frontier = None
-        if msg.poses:
-            pose = msg.poses[0]
-            frontier = {"x": pose.position.x, "y": pose.position.y}
-        with self._lock:
-            self._frontier = {"frontier": frontier}
 
     def on_robot(self, msg):
         q = msg.pose.pose.orientation

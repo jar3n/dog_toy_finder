@@ -26,15 +26,15 @@ docker compose build ros2
 
 The `ros2` image installs Pillow so vision nodes can convert ROS images to JPEG.
 Open-vocabulary inference for the `triangulation` pipeline runs on the computer
-via `./scripts/start_yolo_service.sh` (host venv with CPU torch, ultralytics,
-transformers, and weights in `software/host_vision/models/`). The service starts
-in the background without a model selection; the container selects the backend
-with `POST /configure` from `open_vocab.detector` in the vision YAML
-(`yolo_world`, `yoloe_26`, or `grounding_dino`) and talks to it over HTTP at
-`YOLO_SERVICE_URL` (default `http://localhost:5006`). The `stereo-net` pipeline
-also uses `./scripts/start_stereo_service.sh` for dense-stereo depth on the host
-(`STEREO_SERVICE_URL`, default `http://localhost:5007`; backend from
-`stereo-net.model` in the YAML). Stop both with
+via `./scripts/start_host_vision_services.sh`, which also starts the dense-stereo
+service used by `stereo-net` (host venv with CPU torch, ultralytics,
+transformers, and weights in `software/host_vision/models/`). Both services start
+in the background without a model selection; the container selects the backends
+with `POST /configure` from `open_vocab.detector` and `stereo-net.model` in the
+vision YAML (`yolo_world`, `yoloe_26`, or `grounding_dino`; `lite_any_stereo`,
+`fast_foundation_stereo`, or `rt_igevpp`) and talks to them over HTTP at
+`YOLO_SERVICE_URL` (default `http://localhost:5006`) and
+`STEREO_SERVICE_URL` (default `http://localhost:5007`). Stop both with
 `./scripts/stop_host_vision_services.sh`. Vision does not need an Ollama server;
 Ollama is used separately for ROSA planning.
 
@@ -51,18 +51,7 @@ docker compose stop micro_ros_agent
 ```
 
 The compose service uses host networking, so the agent listens on UDP 8888 on
-the computer directly. The equivalent standalone command is:
-
-```bash
-docker run --rm -it \
-  --name pico-micro-ros-agent \
-  --network host \
-  microros/micro-ros-agent:humble \
-  udp4 --port 8888 -v6
-```
-
-`scripts/launch_all.sh` starts and stops this container automatically when you
-run it from the host.
+the computer directly.
 
 ## micro-ROS library builder
 

@@ -44,8 +44,8 @@ depth).
 | `software/rosa_agent/` | ROSA agent, tools, prompts, tests | [README](software/rosa_agent/README.md) |
 | `tests_e2e/` | End-to-end search tests against a fake robot and scripted vision | [README](tests_e2e/README.md) |
 | `docker/` | Containers: `ros2`, `microros_builder`, and the micro-ROS agent | [README](docker/README.md) |
-| `scripts/` | Setup, launcher, manual drive, vision test, E2E runner | |
-| `docs/` | Install and full-system test/evaluation guides | [README](docs/README.md) |
+| `scripts/` | Setup, calibration, vision test, E2E runner | |
+| `docs/` | Install and experiment guides | [README](docs/README.md) |
 | `data/` | Generated vision and planning comparison trials | [README](data/README.md) |
 | `hardware/` | Text wiring reference and pin summary | [Wiring](hardware/wiring.md) |
 
@@ -120,7 +120,19 @@ pipeline's whole matrix, and repeatable `--detector` / `--depth-model` flags
 restrict it. Every run also writes annotated JPEGs showing the selected
 detection box/centre on each saved shot (plus the operator bearing on the left
 eye), so model localisations can be verified visually; use `--no-overlays` to
-skip them or `--overlays-dir` to move them.
+skip them or `--overlays-dir` to move them. Review those overlays with
+`scripts/review_vision_overlays.py` to label each selected object yes/no; the
+per-model CSVs in the eval folder's `labels/` feed `scripts/plot_vision_eval.py`
+as a separate manual localisation-accuracy panel alongside the automated metrics.
+That script also writes pairwise significance tables, effect panels,
+summary bars, rankings, and heatmaps so every configuration can be compared
+against every other on the paired shots. Its weighted significant-only ranking
+scores significant pairwise wins with the metric weights in
+`data/vision/weights.json` (or the script's defaults) and writes
+`weighted_ranking.csv`, `weighted_ranking.json`, and `weighted_ranking.png`
+beside the plots. The same script's `--mode rank` refreshes
+`data/vision/ranking.csv`, and `--mode accuracy` refreshes
+`data/vision/accuracy.png`.
 
 ## Running the full system
 
@@ -134,8 +146,8 @@ Quick start (host):
 ```bash
 cd docker
 docker compose build
-docker compose up -d micro_ros_agent
-docker compose run --rm ros2
+docker compose up -d micro_ros_agent ros2
+docker exec -it -u dockeruser ros2 bash
 ```
 
 Test the vision pipeline without ROSA:
@@ -159,9 +171,9 @@ cd /workspace/software/ros2_ws/src/dog_toy_finder_motion && python3 -m unittest 
 
 ## Performing the Experiments
 
-Refer to [docs/setup/vision_comparison_guide.md](docs/setup/vision_comparison_guide.md) to run the experiment for comparing stereo vision pipeline configurations. 
+Refer to [docs/comparisons/vision_comparison_guide.md](docs/comparisons/vision_comparison_guide.md) to run the experiment for comparing stereo vision pipeline configurations.
 
-The planner comparison experiment was never run due to time, so the guide is more of a plan rather than a procedure. Refer to it here if you want to do it anyways [docs/setup/planning_comparison_guide.md](docs/setup/planning_comparison_guide.md)
+The planner comparison experiment was not tested, so the [planning comparison guide](docs/comparisons/planning_comparison_guide.md) is a proposed plan rather than a verified procedure. Use it as a starting point if you want to run the experiment.
 
 ## AI Disclosure
 

@@ -75,13 +75,12 @@ ship the `micro_ros_agent` package.
 
 ```bash
 docker compose -f docker/docker-compose.yml build
-docker compose -f docker/docker-compose.yml up -d micro_ros_agent
-docker compose -f docker/docker-compose.yml run --rm ros2
+docker compose -f docker/docker-compose.yml up -d micro_ros_agent ros2
+docker exec -it -u dockeruser ros2 bash
 ```
 
 On the host, before starting the vision node, start both services in the
-background with `./scripts/start_host_vision_services.sh` (or individually with
-`./scripts/start_yolo_service.sh` and `./scripts/start_stereo_service.sh`). No
+background with `./scripts/start_host_vision_services.sh`. No
 model variable is needed: `vision_node` selects its live backend with
 `POST /configure` using `open_vocab.detector` and `stereo-net.model` in the
 vision YAML, while offline `vision_eval` sweeps every supported backend unless
@@ -96,14 +95,10 @@ Inside the ROS 2 container:
 cd /workspace/software/ros2_ws
 colcon build --symlink-install
 source install/setup.bash
-
-# whole stack, one pane per component:
-/workspace/scripts/launch_all.sh
-# plus keyboard manual drive:
-/workspace/scripts/launch_all.sh --manual
 ```
 
-Or run components individually:
+Run each component in its own terminal, following
+[docs/setup/install.md](../docs/setup/install.md#7-start-the-ros-2-stack):
 
 ```bash
 # odometry + EKF + cmd_vel_mux + health monitor

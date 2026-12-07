@@ -37,8 +37,9 @@ mounts below; there is still no URDF or wheel-joint transform tree.
 With the default `imu_z=0.0085` m and `baseline=0.0496` m from
 `vision_detectors.yaml`, the camera optical centres are at `(0.12, ±0.0248,
 0.0535)` m and the IR sensor is at `(0.12, 0, 0.001)` m. `camera_baseline` must
-match `camera.baseline_m` in the vision YAML; `scripts/launch_all.sh` forwards
-that value automatically. The /ir_obstacle/detected message is a headerless
+match `camera.baseline_m` in the vision YAML; pass it as
+`camera_baseline:=...` when it differs from the default. The
+/ir_obstacle/detected message is a headerless
 `Bool`, so its TF frame is informational only and is not used by current
 consumers. The sensor reaches about 0.05 m beyond its face, so an IR hit is
 about 0.17 m ahead of `base_link` with the default mount; `mapping.launch.py`
@@ -100,7 +101,6 @@ package's README for timeouts.
 - The EKF trusts the gyroscope for turn rate and the wheels for forward speed.
   Adjust `linear_speed_std` / `turn_rate_std` in `robot.yaml` if the fused pose
   lags or oscillates.
-- Sensor mount offsets are launch arguments (`imu_*`, `camera_*`, `ir_*`) and
-  are also collected in `scripts/full_system_eval.conf`. Camera and IR height
-  follow `imu_z`, so changing the IMU mount preserves the measured vertical
-  relationships.
+- Sensor mount offsets are launch arguments (`imu_*`, `camera_*`, `ir_*`).
+  Camera and IR height follow `imu_z`, so changing the IMU mount preserves the
+  measured vertical relationships.

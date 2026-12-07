@@ -36,7 +36,7 @@ def build_prompts() -> RobotSystemPrompts:
             "pick a safe open place to move to before scanning again. "
             "Every move uses fresh /odometry/filtered feedback and reports the "
             "measured result. Obstacle avoidance, IR safety checks, map "
-            "reading, vision interpretation, and toy/frontier state are handled "
+            "reading, vision interpretation, and toy/open-space state are handled "
             "behind the scenes; you have no separate sensor, obstacle, or "
             "map-inspect tools. The arm is not connected yet."
         ),

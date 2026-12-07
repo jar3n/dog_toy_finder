@@ -19,7 +19,7 @@ or a manual command using this ROS package.
 
 Parameters
 ----------
-config_path       : str   detector YAML path (from full_system_eval.conf)
+config_path       : str   detector YAML path (stereo_vision.launch.py config_path)
 pipeline          : str   triangulation|stereo-net (empty = VISION_PIPELINE / YAML)
 yolo_service_url  : str   host detector service (empty = env / YAML / default)
 stereo_service_url: str   host dense-depth service (empty = env / YAML / default)

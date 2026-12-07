@@ -96,7 +96,7 @@ by being the only publisher on the Pico's topic:
   `no_odometry`, or `none`.
 
 `robot.launch.py` starts one `cmd_vel_mux` by default. Its parameters come from
-the bringup launch and `scripts/full_system_eval.conf`:
+the bringup launch:
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -115,15 +115,14 @@ ros2 topic echo /cmd_vel_source
 
 `manual_drive` publishes `/cmd_vel_manual` from keyboard input, for moving the
 robot by hand while the bringup stack is running. The mux gives these commands
-priority over every autonomous source. The easiest launch is the full-stack
-launcher with `--manual`, which starts every component and selects a `manual`
-tmux window:
+priority over every autonomous source. Run both commands in the ROS 2
+container, starting the bring-up stack in one terminal:
 
 ```bash
-./scripts/launch_all.sh --manual
+ros2 launch dog_toy_finder_bringup robot.launch.py
 ```
 
-The node can also be started on its own:
+Then start the keyboard driver in another terminal:
 
 ```bash
 ros2 run dog_toy_finder_motion manual_drive
@@ -132,9 +131,7 @@ ros2 run dog_toy_finder_motion manual_drive --ros-args \
     -p linear_speed:=0.10 -p angular_speed:=0.4
 ```
 
-On the host, `./scripts/manual_drive.sh` opens the ROS 2 container with a TTY
-and runs the same node. When started through `launch_all.sh`, the speeds and
-timeout come from the `MANUAL_*` values in `scripts/full_system_eval.conf`.
+Pass speeds and timeout as ROS parameters with `--ros-args -p ...`.
 
 | Key | Action |
 |---|---|

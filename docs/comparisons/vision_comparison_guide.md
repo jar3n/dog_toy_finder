@@ -5,11 +5,11 @@ Save rectified left/right images with operator-entered ground truth once, then
 replay every saved capture offline through the full model matrix in one command:
 all detectors for `triangulation` and all detector/depth pairs for `stereo-net`.
 Planning model comparison is separate; see the
-[planning comparison guide](planning_comparison_guide.md).
+[planning comparison guide](planning_comparison_guide.md) (not tested).
 
 Live `/vision/ask` requests use the pipeline selected with
-`pipeline:=triangulation|stereo-net` on the launch command, `VISION_PIPELINE` in
-`scripts/full_system_eval.conf`, or the top-level `pipeline` key in
+`pipeline:=triangulation|stereo-net` on the launch command, the
+`VISION_PIPELINE` environment variable, or the top-level `pipeline` key in
 `vision_detectors.yaml`. `vision_eval` defaults to the full model matrix; pass
 `--pipeline NAME` to evaluate one pipeline's matrix, or repeatable
 `--detector` / `--depth-model` flags to restrict it:
@@ -59,16 +59,25 @@ data/
     captures/<run_id>/<capture_id>/shot_01/meta.json
     captures/<run_id>/<capture_id>/shot_02/...       # one directory per shot
     captures/<run_id>/<capture_id>/shot_03/...
-    vision_eval_triangulation__yolo_world_trials.csv      # one trio per matrix run
-    vision_eval_triangulation__yolo_world_results.jsonl
-    vision_eval_triangulation__yolo_world_summary.json
-    vision_eval_stereo-net__yolo_world__lite_any_stereo_trials.csv
-    vision_eval_stereo-net__yolo_world__lite_any_stereo_results.jsonl
-    vision_eval_stereo-net__yolo_world__lite_any_stereo_summary.json
-    ...                                          # all 12 combinations
-    vision_eval_all_trials.csv                 # rows from every run
-    vision_eval_all_summary.json               # index of all runs
-    vision_eval_analysis.json
+    vision_eval_<timestamp>_seed_<seed>/
+      vision_eval_triangulation__yolo_world_trials.csv      # one trio per matrix run
+      vision_eval_triangulation__yolo_world_results.jsonl
+      vision_eval_triangulation__yolo_world_summary.json
+      vision_eval_stereo-net__yolo_world__lite_any_stereo_trials.csv
+      vision_eval_stereo-net__yolo_world__lite_any_stereo_results.jsonl
+      vision_eval_stereo-net__yolo_world__lite_any_stereo_summary.json
+      ...                                          # all 12 combinations
+      vision_eval_all_trials.csv                 # rows from every run
+      vision_eval_all_summary.json               # index of all runs
+      vision_eval_analysis.json
+      vision_eval_overlays/<run_key>/...         # annotated review images
+      vision_eval_plots/                         # plots and report
+      labels/<run_key>.csv                       # manual overlay review, one per model
+      labels/summary.csv
+      labels/summary_by_target.csv
+    accuracy.png                                 # manual-accuracy chart from labels/
+    weights.json                                 # optional weighted-ranking weights
+    ranking.csv                                  # weighted significant-only ranking
 ```
 
 A scene captured with `--shots 1` keeps the older flat layout with `left.jpg`,
@@ -92,30 +101,26 @@ source install/setup.bash
 ```
 
 The `ros2` image ships Pillow for JPEG conversion. Open-vocabulary detection
-itself runs on the computer: `./scripts/start_yolo_service.sh` starts a
-background service that creates a host venv with CPU
-torch/ultralytics/transformers and prepares all supported weights under
-`software/host_vision/models/` (`yolov8s-world.pt`, `yoloe-26s-seg.pt`, and
-`IDEA-Research/grounding-dino-tiny`). One detector runs at a time. The live node
-selects the backend with `POST /configure` from `open_vocab.detector` in the
-vision YAML (`yolo_world`, `yoloe_26`, or `grounding_dino`); offline `vision_eval`
-selects each one in turn while sweeping the matrix. The container sends rectified
-JPEGs to that service at `YOLO_SERVICE_URL` (default `http://localhost:5006`).
-
-For the `stereo-net` pipeline also start `./scripts/start_stereo_service.sh` on
-the host. It reuses the same venv and serves dense disparity at
-`STEREO_SERVICE_URL` (default `http://localhost:5007`). It prepares all three
-upstream repositories and checkpoints under `software/host_vision/models/`;
-the live node selects the backend with `POST /configure` from `stereo-net.model`
-(`lite_any_stereo`, `fast_foundation_stereo`, or `rt_igevpp`), while offline
-`vision_eval` cycles through all three for each detector. The depth model
-name, not the detector name, is recorded in the `model` column so runs can be
-compared. Device and checkpoint overrides belong in the vision YAML (or in the
-service process environment), not in the start commands. Stop both services
-with `./scripts/stop_host_vision_services.sh`.
+and dense stereo run on the computer: `./scripts/start_host_vision_services.sh`
+starts both background services and creates a host venv with CPU
+torch/ultralytics/transformers, preparing all supported detector weights and
+depth repositories under `software/host_vision/models/`
+(`yolov8s-world.pt`, `yoloe-26s-seg.pt`, `IDEA-Research/grounding-dino-tiny`, and
+the three depth checkpoints). The detector listens on `YOLO_SERVICE_URL`
+(default `http://localhost:5006`) and the depth service on `STEREO_SERVICE_URL`
+(default `http://localhost:5007`). One detector and one depth model run at a
+time. The live node selects each backend with `POST /configure` from
+`open_vocab.detector` (`yolo_world`, `yoloe_26`, or `grounding_dino`) and
+`stereo-net.model` (`lite_any_stereo`, `fast_foundation_stereo`, or `rt_igevpp`)
+in the vision YAML; offline `vision_eval` cycles through every backend unless
+filtered. The container sends rectified JPEGs to those services. For
+`stereo-net`, the depth model name, not the detector name, is recorded in the
+`model` column so runs can be compared. Device and checkpoint overrides belong
+in the vision YAML (or in the service process environment), not in the start
+command. Stop both services with `./scripts/stop_host_vision_services.sh`.
 
 No vision Ollama server is needed. Ollama is only used by the
-[planning comparison guide](planning_comparison_guide.md); see
+[planning comparison guide](planning_comparison_guide.md) (not tested); see
 [`software/rosa_agent/README.md`](../../software/rosa_agent/README.md) for its
 setup.
 
@@ -129,8 +134,8 @@ ros2 run dog_toy_finder_data llm_trials --help
 
 Edit
 `/workspace/software/ros2_ws/src/dog_toy_finder_vision/config/vision_detectors.yaml`
-(or point `VISION_DETECTOR_CONFIG` in `scripts/full_system_eval.conf` at your
-own copy). At minimum, set the calibrated `camera.left.fx/fy/cx/cy`,
+(or pass `config_path:=...` on the launch command, or set
+`VISION_DETECTOR_CONFIG`). At minimum, set the calibrated `camera.left.fx/fy/cx/cy`,
 `camera.right.fx/fy/cx/cy`, `camera.baseline_m`, and the valid
 `camera.depth_min_m`/`depth_max_m`. The top-level `pipeline` key selects the
 vision pipeline for the live `/vision/ask` node (`stereo-net` by default, with
@@ -148,7 +153,7 @@ each matrix run. The left eye's `fx` and the shared
 `cx`/`fx` set the bearing. Because the rectified principal points differ,
 both pipelines use `disparity = (u_left - u_right) - (left.cx - right.cx)` before
 computing `distance = left.fx * baseline_m / disparity`. Use
-[camera_calibration.md](camera_calibration.md) to measure these
+[camera_calibration.md](../setup/camera_calibration.md) to measure these
 values and the stereo baseline for your rig before starting capture. That
 procedure also saves both eyes' `K` matrices and the solved rotation to a
 calibration JSON; pass it as `calibration_file:=` (or set
@@ -214,13 +219,13 @@ and puts all of its generated files there; pilot folders are named
 explicit `--output-dir`, `--captures-dir`, `--output-csv`, `--results-json`, or
 `--summary-json` still wins.
 
-`scripts/full_system_eval.conf` defines these defaults. The YAML at `config`
-must be the same file whose per-eye intrinsics and baseline you checked above;
-`vision_capture` copies those values into each `meta.json`. The config also
-reads `camera.width`, `height`, `baseline_m`, and both eyes' `fx/fy/cx/cy` from
-that YAML into the launch arguments below, so the live pipeline and the capture
-metadata share one set of numbers. If the calibration JSON from
-[camera_calibration.md](camera_calibration.md) exists, use the same
+`vision_capture` and `vision_eval` use the YAML at `config` for these defaults.
+That must be the same file whose per-eye intrinsics and baseline you checked
+above; `vision_capture` copies those values into each `meta.json`.
+`stereo_vision.launch.py` reads `camera.width`, `height`, `baseline_m`, and both
+eyes' `fx/fy/cx/cy` from that YAML into its launch arguments, so the live
+pipeline and the capture metadata share one set of numbers. If the calibration JSON from
+[camera_calibration.md](../setup/camera_calibration.md) exists, use the same
 `calibration_file` below so the saved JPEGs are rectified with the solved
 `K2`/`R` instead of the identity-rectification fallback.
 
@@ -573,16 +578,12 @@ root on the host, start both in the background:
 ./scripts/start_host_vision_services.sh
 ```
 
-Or start them individually:
-
-```bash
-./scripts/start_yolo_service.sh
-./scripts/start_stereo_service.sh
-```
-
-No model variable is needed. Each script prepares its venv and weights on first
-run, writes a PID file under `/tmp`, waits for `/health`, and leaves the service
-running in the background. Check readiness with:
+No model variable is needed. The script prepares the venv and weights on first
+run, writes PID files under `/tmp`, waits for both `/health` endpoints, and
+leaves the services running in the background. Pass `--device cpu` to use the
+same device for both services, or `--detector-arg` / `--depth-arg` for
+service-specific options; `YOLO_DEVICE` and `STEREO_DEVICE` also work. Check
+readiness with:
 
 ```bash
 curl http://localhost:5006/health
@@ -600,8 +601,7 @@ when finished:
 ./scripts/stop_host_vision_services.sh
 ```
 
-Or stop them individually with `./scripts/stop_yolo_service.sh` and
-`./scripts/stop_stereo_service.sh`. The YAML still selects the live
+The YAML still selects the live
 `/vision/ask` backend for `vision_node`; offline `vision_eval` ignores that
 selection and sweeps every backend unless `--detector` / `--depth-model` filters
 are given. If you pass `--pipeline triangulation`, the depth service is not
@@ -799,9 +799,11 @@ ros2 run dog_toy_finder_data llm_trials analyze "/workspace/data/vision/vision_e
     --confidence 0.99 --pair-field run_id,scene --json
 ```
 
-Set `LLM_TRIAL_CONFIDENCE` in `scripts/full_system_eval.conf` for the confidence
-level used in evaluation runs. Pairs with fewer than two observations get no
-p-value; rows with different `ask_id` values are never compared.
+Set the `LLM_TRIAL_CONFIDENCE` environment variable for the confidence level
+used in evaluation runs. Pairs with fewer than two observations get no
+p-value; rows with different `ask_id` values are never compared. See
+[Metric definitions and statistical analysis](#metric-definitions-and-statistical-analysis)
+for the full metric catalogue, interval formulas, rank rules, and weighting.
 
 ## Collecting with a template instead
 
@@ -842,7 +844,7 @@ Fill in the answer and ground-truth columns (including
 | `detector_gpu_utilization_percent_avg`, `detector_gpu_utilization_percent_peak` | GPU-wide utilization while the detector service ran. |
 | `depth_*` | Same resource columns for the depth service; blank when `triangulation` does not use it. |
 | `resource_efficiency` | `0–1` efficiency from CPU, RAM, and GPU usage across the matrix (`1` = lowest usage). |
-| `overall_score` | `0.65 × score + 0.35 × resource_efficiency`; equals `score` when resource metrics are unavailable. |
+| `overall_score` | Automated score: `0.65 × score + 0.35 × resource_efficiency`; equals `score` when resource metrics are unavailable. The plot script recomputes a manual-label version for its overall-score plot and ranking when labels exist. |
 
 Each summary manifest also reports `bearing_mae_deg` and
 `bearing_within_rate` for each `model` value reported by its pipeline (detector
@@ -856,10 +858,361 @@ overlay is labelled `FALSE POSITIVE` rather than a normal hit. Blank
 ground-truth fields are ignored, so partial annotation still produces useful
 results.
 
+## Metric definitions and statistical analysis
+
+This section defines the metrics and tests used by
+`scripts/plot_vision_eval.py`. The `llm_trials analyze` command in the previous
+section computes the same paired statistics directly from a single trials CSV;
+the results script reproduces the relevant parts for the whole matrix.
+
+### Observations and pairing
+
+The unit of analysis is one saved object in one saved shot. Vision rows are
+paired by `run_id` + `ask_id`; for offline captures, `ask_id` is the shot ID
+for the primary object and the shot ID plus `__additional_NN` for each extra
+object. Every configuration is therefore compared on the same objects in the
+same shots. Rows with different IDs are never compared. The equal-weight plot
+comparisons skip a pair with fewer than two shared observations; the weighted
+script treats a pair with fewer than three as a non-significant tie.
+
+The pairing rule matters for the denominators:
+
+- Automatic metrics use every row where the metric is nonblank.
+- A metric ending in `_detected` uses only rows where the configuration
+  reported a visible target.
+- A metric ending in `_correct` uses only rows the overlay reviewer marked
+  correct.
+- A paired test uses only the IDs where both configurations have that metric.
+- Manual localisation accuracy uses the reviewed labels; a configuration with
+  no label CSV is reported as `n/a` rather than silently dropped.
+
+### Per-shot columns written by `vision_eval`
+
+| Column | Definition |
+| --- | --- |
+| `target_visible` | The detector's visible/not-visible answer. |
+| `visible_correct` | `1` when `target_visible` equals `gt_target_visible`, else `0`. |
+| `distance_m` | Optical-axis distance in metres, `0` when the target is not visible. |
+| `center_offset_m` | Signed lateral offset from the optical axis in metres, positive to the robot's left. |
+| `lateral_bearing_deg` | Detector bearing in degrees, positive to the robot's left. |
+| `distance_error_m` | Absolute distance error in metres against the operator's ground truth. A missed target is normally reported at distance `0`, so it contributes the ground-truth distance; a blank distance is excluded. |
+| `bearing_error_deg` | Absolute bearing error in degrees against the operator's ground truth. |
+| `distance_within_tolerance` | `1` when both sides have a distance and `abs(predicted - truth) <= --tolerance` (default `0.25 m`). |
+| `bearing_within_tolerance` | `1` when both sides have a bearing and `abs(predicted - truth) <= --bearing-tolerance` (default `5°`). |
+| `obstacle_correct` | `1` when the obstacle answer matches `gt_obstacle_ahead`. |
+| `score` | Automated detection score for the row: the mean of the applicable checks below. |
+| `latency_s` | Wall-clock seconds for the configuration to answer that shot. |
+| `manual_correct` | `1` when the overlay reviewer selected `yes`, `0` for `no`, blank when the shot was skipped or not reviewed. |
+
+The automated check set is:
+
+- `visible_correct` always applies.
+- For a visible target, `distance_within_tolerance` applies when both sides
+  have a distance, `bearing_within_tolerance` applies when both sides have a
+  bearing, and `obstacle_correct` applies when `gt_obstacle_ahead` is filled.
+- For an absent target, only `visible_correct` and, when present,
+  `obstacle_correct` apply. A correct non-detection scores `1.0`; a
+  false-positive detection scores `0` for visibility.
+- Blank checks are not applicable and are excluded from the mean, so they are
+  never counted as failures.
+
+`manual_correct` is independent of `score`: it checks that the selected object
+was the right object, while `score` checks visibility and numeric tolerance. A
+configuration can pick a distractor and still report plausible numbers, or pick
+the right object and measure it poorly, so the two metrics answer different
+questions.
+
+### Configuration-level metrics
+
+These are the columns in `config_metrics.csv`, `config_metrics.json`, and the
+generated report.
+
+| Metric | Definition | Direction |
+| --- | --- | --- |
+| Detection performance | Mean `score` over all rows. | Higher is better. |
+| Manual localisation accuracy | Mean `manual_correct` over reviewed rows, i.e. `yes / (yes + no)`. | Higher is better. |
+| Visibility | Mean `visible_correct`. | Higher is better. |
+| Distance within tolerance | Mean `distance_within_tolerance`. | Higher is better. |
+| Bearing within tolerance | Mean `bearing_within_tolerance`. | Higher is better. |
+| Obstacle accuracy | Mean `obstacle_correct`. | Higher is better. |
+| Distance MAE | Mean `distance_error_m` over rows with an error. | Lower is better. |
+| Distance RMSE | `sqrt(mean(distance_error_m²))` over the same rows. | Lower is better. |
+| Bearing MAE | Mean `bearing_error_deg`. | Lower is better. |
+| Bearing RMSE | `sqrt(mean(bearing_error_deg²))`. | Lower is better. |
+| Latency | Mean `latency_s`. | Lower is better. |
+| Resource efficiency | `0–1` score from CPU, RAM, and GPU usage across the matrix; `1` is the lowest usage. | Higher is better. |
+| Overall score | `0.65 × manual localisation accuracy + 0.35 × resource efficiency`. | Higher is better. |
+| Automated overall score | `0.65 × mean score + 0.35 × resource efficiency`, preserved for comparison. | Higher is better. |
+
+`overall_score` falls back to the automated overall score when a row has no
+manual label, and to manual accuracy when resource efficiency is unavailable.
+The `score` column in the raw trials CSV remains the automated detection score;
+the report's overall score is the manual-weighted value when labels exist.
+
+MAE is the average absolute error. RMSE is the square root of the average
+squared error, so large misses and outliers affect it more strongly than MAE.
+Both use only rows with a nonblank error, which means a target that was not
+reported contributes its full ground-truth error rather than being dropped.
+
+Resource efficiency uses these low-is-better components: detector CPU average,
+detector RAM RSS peak, detector GPU process-memory peak, depth CPU average,
+depth RAM RSS peak, depth GPU process-memory peak, and device-wide GPU
+utilization average. Each component is min-max normalized across the
+configurations in the run, the lowest score becomes `1.0`, the highest becomes
+`0.0`, and the available components are averaged. Missing components are
+skipped.
+
+### Metric families used by the weighted ranking
+
+`scripts/plot_vision_eval.py` exposes a larger catalogue through `--mode rank`.
+Run `python3 scripts/plot_vision_eval.py --list-metrics` for the current list.
+The names follow these families:
+
+| Family | Meaning |
+| --- | --- |
+| `distance_mae`, `distance_rmse`, `bearing_mae`, `bearing_rmse`, `lateral_offset_mae` | Error over every row with an error; misses included. |
+| `*_detected` | The same error restricted to rows where a target was reported. |
+| `*_correct` | The same error restricted to rows the reviewer marked correct. |
+| `*_penalized` | Error over every reviewed row that has a raw error, replacing a wrong answer with the fixed penalty from `weights.json` (`2.0 m` and `20°` by default). |
+| `distance_hit`, `bearing_hit` | Binary tolerance pass over rows with the tolerance value; misses count as failures. |
+| `distance_hit_detected`, `bearing_hit_detected` | Tolerance pass given a reported target. |
+| `distance_hit_correct`, `bearing_hit_correct` | Tolerance pass on shots judged correct. |
+| `success_distance`, `success_bearing`, `success_both` | `1` only when the shot is correct and also within the distance, bearing, or both tolerances over all reviewed shots. |
+| `visible_accuracy` | Visibility answer matches ground truth. |
+| `recall` | Target reported visible on shots where it really is visible. |
+| `false_positive_rate` | Target reported on absent-target shots; very low power because absent-target captures are rare. |
+| `latency` | Seconds per shot. |
+| `efficiency` | Deterministic configuration-level resource score. |
+| `detection_score` | Automated row score; redundant with the tolerance metrics and off by default. |
+| `manual_accuracy` | Overlay reviewer's object-selection judgement. |
+
+Append `@subset` to any metric to restrict it. Available subsets are
+`occluded`, `unoccluded`, `near` (`<= 0.5 m`), `mid` (`1.0 m`), `far`
+(`>= 1.5 m`), `offaxis`, `onaxis`, and the object labels
+`green_and_blue_ball`, `white_bottle`, `black_bottle`, and `drinking_glass`.
+For example, `manual_accuracy@occluded` uses only occluded scenes, and
+`distance_mae@far` uses only far scenes.
+
+`_correct` and `_detected` metrics compare configurations only on the shots
+both configurations got right or both reported. A weak configuration therefore
+has few shared shots and mostly ties against a strong one. The `_penalized`
+metrics avoid that by scoring every reviewed shot, with a fixed penalty for a
+wrong or missed answer.
+
+### Descriptive statistics and uncertainty
+
+For each configuration and metric, the plot script reports:
+
+- `n`: number of nonblank observations.
+- `mean`: arithmetic mean.
+- `ci95`: `1.96 × SEM`, where `SEM = sqrt(sample variance / n)`. This is the
+  normal-approximation interval used by the bar charts.
+- `min` and `max`.
+- For RMSE, the RMSE value and its own interval described below.
+
+`llm_trials analyze` reports a t-based confidence interval at the requested
+level instead. The `--mode accuracy` chart reports a 95% nonparametric
+percentile bootstrap interval for manual localisation accuracy by default
+(10,000 resamples, seed printed on the chart) or a Wilson score interval with
+`--ci wilson`.
+
+RMSE intervals use the delta method. Let `s²` be the sample variance of the
+squared errors and `n` the number of rows. The variance of the mean squared
+error is approximately `s² / n`, so the variance of the root mean squared error
+is:
+
+```text
+Var(RMSE) ≈ (s² / n) / (4 × RMSE²)
+```
+
+The reported interval is `RMSE ± 1.96 × sqrt(Var(RMSE))`. The same variance is
+in `config_metrics.csv` as `distance_rmse_variance` and
+`bearing_rmse_variance`, and the plots use the matching `*_rmse_ci95` values.
+
+### Paired significance tests
+
+Pairwise comparisons keep only the IDs where both configurations have the
+metric and compute differences as `model_a - model_b`.
+
+- Manual localisation accuracy is binary (`yes`/`no`). It uses the exact
+  two-sided McNemar test on the discordant pairs: `only_a` shots where A is
+  correct and B is not, and `only_b` the reverse. With `n = only_a + only_b`,
+  `p = 2 × P(X <= min(only_a, only_b))` for `X ~ Binomial(n, 0.5)`, capped at
+  `1`. When there are no discordant pairs, `p = 1`.
+- Detection score, distance absolute error, bearing absolute error, and latency
+  use a two-sided paired t-test on the per-shot differences:
+  `t = mean(d) / (sd(d) / sqrt(n))` with `n - 1` degrees of freedom. If there
+  are fewer than two pairs, or the differences have zero variance, the test
+  returns no p-value or a degenerate result rather than dividing by zero.
+- Cohen's dz is `mean(d) / sd(d)` and is written for the t-tested metrics.
+  McNemar comparisons report the discordant counts instead.
+
+The weighted ranking can also test on per-scene averages with
+`--cluster scene`, which treats the shots from one scene as one observation and
+is the more conservative choice when shots within a scene are not independent.
+It can use the exact McNemar test for binary metrics with
+`--binary-test mcnemar`.
+
+### Multiple comparisons
+
+Every metric is tested across every configuration pair. For `m` pairs in one
+metric, raw p-values are sorted ascending and the Holm step-down adjustment is
+applied:
+
+```text
+p_holm(i) = max over j <= i of min(1, (m - j + 1) × p_sorted(j))
+```
+
+The adjusted value is written as `p_holm`; `significant` is `p_holm < 0.05`.
+Because the correction is applied within each metric, the five plot metrics
+(manual accuracy, detection score, distance error, bearing error, and latency)
+are corrected separately, not as one combined family across metrics. The weighted
+ranking applies the same Holm rule within each metric and across all
+configuration pairs.
+
+Significance heatmaps use `***` for `p < 0.001`, `**` for `p < 0.01`, and `*`
+for `p < 0.05`. Effect panels plot the mean paired difference against
+`-log10(p_holm)`, with the sign flipped for lower-is-better metrics so that
+positive always favours model A.
+
+### Pairwise rankings
+
+Two equal-weight rankings are produced from the same five metrics.
+
+**All-outcome ranking.** For each metric and each configuration pair, the
+configuration with the better mean gets one win, the other gets one loss, and
+an exact mean tie gives half a win to each side. A configuration's per-metric
+win rate is:
+
+```text
+(wins + 0.5 × ties) / (number of configurations - 1)
+```
+
+The overall rate is the mean of the per-metric rates, which is the same as
+summing wins, losses, and ties across metrics and applying the same formula.
+This ranking uses the ordering of the means whether or not the paired test was
+significant.
+
+**Significant-only ranking.** The same wins and losses are counted only for
+pairs whose Holm-adjusted test is significant. Non-significant pairs are
+treated as ties, so they contribute half a win to each side. This ranking shows
+only the ordering the tests actually support, and it is usually more
+conservative than the all-outcome ranking.
+
+Per-metric rankings are produced for manual localisation accuracy, detection
+score, distance absolute error, bearing absolute error, and latency. The
+`pairwise_ranking.csv` and `pairwise_ranking.json` files contain both the
+all-outcome and significant-only ranks and rates for every metric.
+
+### Weighted ranking
+
+The weighted leaderboard combines the same paired tests with explicit metric
+weights from `data/vision/weights.json` or the built-in defaults. For each
+metric with a positive weight:
+
+1. Compare every configuration pair on the shots both configurations answered.
+2. Apply the paired t-test, or exact McNemar for binary metrics, and
+   Holm-correct within that metric. An RMSE metric is tested on the per-shot
+   squared errors and then interpreted in the RMSE direction.
+3. Give a significant winner one win and the loser one loss. A
+   non-significant pair is half a win for each side.
+4. Compute the per-metric rate as `(wins + 0.5 × ties) / (n_configs - 1)`.
+
+The final score is the weighted average of the per-metric rates:
+
+```text
+score = Σ(weight × per-metric rate) / Σ(weight)
+```
+
+Weights are relative and may be zero or missing to disable a metric.
+`--set NAME=WEIGHT` overrides one weight without editing the file. The script's
+default weights are: distance RMSE penalized `6`, bearing RMSE penalized `5`,
+distance MAE penalized `5`, bearing MAE penalized `4`, latency `2`, and
+efficiency `1`. An optional `data/vision/weights.json` can override these
+values.
+
+Two details differ from the equal-weight ranking:
+
+- `*_penalized` metrics cover every reviewed shot, so a wrong or missed answer
+  cannot be hidden by dropping it from the denominator.
+- Resource efficiency is deterministic and configuration-level, so it is
+  compared directly: the higher efficiency wins, equal values tie, and no
+  significance test is applied.
+
+The weighted report keeps the same significant-only semantics as the unweighted
+significant-only ranking: a non-significant pair is a tie, not a win for the
+better-looking mean.
+
+### Assumptions and caveats
+
+- The paired tests assume the matched shots are the independent observations.
+  Shots from the same scene may be correlated; use `--cluster scene` when that
+  matters.
+- The normal-approximation intervals on the bar charts are descriptive. The
+  bootstrap interval is the more appropriate uncertainty estimate for the
+  manual accuracy proportion, especially with few labels.
+- Holm controls the family-wise error rate within each metric. It does not make
+  the five metrics independent of each other, and it does not correct across
+  metrics.
+- Absent-target captures are rare, so `false_positive_rate` has very low power.
+  Treat it as descriptive unless more absent-target scenes are captured.
+- The automated detection score and manual localisation accuracy are separate
+  checks. They are not combined into a single accuracy number; the overall score
+  deliberately uses the manual check because it is the stronger test of whether
+  the right object was selected.
+- A configuration with no labels is reported as `n/a` and is excluded from the
+  manual accuracy and weighted-ranking metrics, but remains in the automated
+  plots and tables.
+
+## Review overlays and manual localization accuracy
+
+`vision_eval` writes annotated detection images under
+`vision_eval_overlays/<run_key>/<run_id>/<capture_id>/`. Review them before
+plotting so the comparison includes a check on whether the detector really
+selected the toy, independent of its distance and bearing numbers.
+
+```bash
+python3 scripts/review_vision_overlays.py \
+    data/vision/vision_eval_<timestamp>_seed_<seed>/vision_eval_overlays
+```
+
+The reviewer sees one model at a time and one target at a time. Press `y` when
+the detector picked the correct object, `n` when it did not, `s` to skip,
+`b` to go back, `t` to skip the rest of a target, `m` to skip the rest of a
+model, and `q` to quit. Triangulation left/right images are shown as one pair
+and get one label, so every configuration is judged on the same number of
+shots. Labels are saved beside the overlays in the eval folder's `labels/`
+directory, with `summary.csv` and `summary_by_target.csv` totals. Re-run the
+same command any time to review or change existing labels; `--resume`,
+`--restart`, `--review`, `--only yes|no`, `--skip-target`, and `--skip-model`
+control what is shown.
+
+For a standalone manual-accuracy chart:
+
+```bash
+python3 scripts/plot_vision_eval.py --mode accuracy
+```
+
+`--mode all` (the default) also writes the same chart to `data/vision/accuracy.png`.
+
+`scripts/plot_vision_eval.py` reads the same label CSVs automatically and adds
+manual localisation accuracy to `config_metrics.csv`, `config_metrics.json`,
+the per-object and per-scene drill-down tables, the report headline, and
+`manual_accuracy.png` plus `accuracy_stacked.png` (automated detection and
+manual localisation bars overlaid at the same position for comparison). A
+configuration with no label CSV is reported as `n/a`
+instead of being dropped. Labels are read from the eval folder's `labels/`;
+pass `--labels-dir DIR` to read them elsewhere, or `--no-labels` to ignore
+them. When labels are present, the
+overall score plot and configuration ranking use
+`0.65 × manual localisation accuracy + 0.35 × resource efficiency`; rows without
+a label fall back to the automated overall score. The pairwise rankings are
+separate and use their own metric definitions described below.
+
 ## Plotting a completed matrix
 
-After a full matrix evaluation, generate comparison plots and a metrics table
-from the same outputs with matplotlib:
+After a full matrix evaluation, generate comparison plots, metrics tables, the
+rankings, and the manual-accuracy chart from the same outputs with matplotlib:
 
 ```bash
 python3 -m pip install -r scripts/requirements-vision-plots.txt
@@ -867,21 +1220,36 @@ python3 scripts/plot_vision_eval.py \
   --captures-dir data/vision/captures
 ```
 
+`scripts/plot_vision_eval.py` is the single results script. `--mode all` is the
+default and writes the eval plots plus `data/vision/ranking.csv` and
+`data/vision/accuracy.png`. `--mode eval` writes only the eval plots and their
+weighted ranking, `--mode rank` writes only the ranking, and `--mode accuracy`
+writes only the manual-accuracy chart.
+
 The script reads `vision_eval_all_summary.json` and each run's trial CSV from
 the newest `data/vision/vision_eval_<timestamp>_seed_<seed>/` folder (or an
 explicit `--eval-dir`; older outputs kept beside the captures are still found);
 it does not contact a model service or re-score captures. It writes
-`vision_eval_plots/` inside that same eval folder, including overall score,
-detection performance, resource efficiency, CPU/RAM and device-wide GPU
+`vision_eval_plots/` inside that same eval folder, including overall score
+(manual localisation accuracy weighted with resource efficiency when label
+CSVs are present, otherwise the automated accuracy+resource score),
+detection performance, manual localisation accuracy and an overlaid
+automated-vs-manual accuracy comparison (when the label CSVs are present),
+resource efficiency, CPU/RAM and device-wide GPU
 utilization percentages by pipeline and by configuration, visibility,
 distance/bearing MAE
-and RMSE, latency, tolerance-rate, latency-vs-accuracy, stereo-net
+and RMSE (with 95% confidence-interval error bars), latency,
+tolerance-rate, latency-vs-accuracy, stereo-net
 detector-by-depth, object-difficulty, per-object, per-scene, and
 scene-difficulty plots. Point it
 at a pilot capture tree or pass `--pilot` to select the newest
 `pilot_vision_eval_*` folder instead.
 `config_metrics.csv` and `config_metrics.json` include the separate per-process
-CPU/RAM/GPU columns alongside the score and accuracy metrics. The
+CPU/RAM/GPU columns alongside the score and accuracy metrics, plus
+`distance_rmse_ci95`/`distance_rmse_variance` and
+`bearing_rmse_ci95`/`bearing_rmse_variance`. The RMSE plots and tables use those
+95% intervals; they come from the delta-method variance of RMSE over the
+squared errors. The
 `per_object_*` and `per_scene_*`
 CSV/JSON tables, and `README.md` in that directory contain the underlying values
 and a short summary. The drill-down tables aggregate the same trial rows by
@@ -890,6 +1258,121 @@ ranks object labels from hardest to easiest by detection performance with 95%
 confidence intervals and shows visibility, distance, and bearing success rates;
 absent-target `none` captures are excluded. Pass `--output-dir DIR` to place
 them elsewhere.
+
+`pairwise_significance.csv` and `pairwise_significance.json` compare every
+configuration with every other configuration on the same paired shots. Manual
+localisation accuracy uses an exact McNemar test on the paired yes/no overlay
+labels; detection score, absolute distance/bearing error, and latency use a
+paired t-test. `p_holm` applies the Holm correction within each metric across
+all configuration pairs, and `significant` marks adjusted `p < 0.05`.
+`pairwise_effects.png` plots every comparison as an effect panel: the x axis
+is the mean paired difference (flipped for lower-is-better metrics so positive
+always favours model A), the y axis is `-log10(Holm p)`, and marker shape shows
+model A's pipeline. `pairwise_significance_summary.png` stacks significant and
+non-significant pair counts per metric. `pairwise_ranking.png` and
+`pairwise_ranking_by_metric.png` rank configurations by all pairwise wins:
+each pair awards the better mean one win, and the overall rate averages the
+metrics that have pairwise comparisons equally (all five when manual labels
+are present). `pairwise_significant_ranking.png` and
+`pairwise_significant_ranking_by_metric.png` show the same rankings using only
+significant outcomes, treating non-significant pairs as ties. `significance_<metric>.png` shows the full matrix for manual localisation
+accuracy, detection score, distance error, bearing error, and latency, with
+`***`/`**`/`*` markers; `README.md` summarises the significant-pair counts,
+strongest differences, and pairwise leaderboard.
+
+When pandas and scipy are installed, the same script also computes the weighted
+ranking and writes `weighted_ranking.csv`, `weighted_ranking.json`,
+`weighted_ranking.png`, and `weighted_ranking_report.txt` beside the other
+outputs, and adds a weighted significant-only ranking section to `README.md`.
+The weights come from `data/vision/weights.json` when that file exists,
+otherwise from the script's built-in defaults. Pass `--weights FILE` to choose
+another weights file, `--set NAME=WEIGHT` to override one value, or
+`--no-weighted-ranking` to skip it. `--no-labels` also skips the weighted
+ranking because the default weights use the manual overlay labels, and
+`--labels-dir` selects the label directory for both the plots and the ranking.
+`pairwise_ranking.*` remains the equal-weight diagnostic; the weighted ranking
+is the configurable leaderboard. The weighted leaderboard counts only
+significant pairwise outcomes: a significant winner gets a win, the loser a
+loss, and a non-significant pair is half a win for each side.
+
+## Weighted configuration ranking
+
+`--mode rank` ranks the matrix with explicit metric weights, using the same
+paired shots as the plot script. For every metric with a positive weight, each
+configuration pair is compared on the shots both configurations answered.
+Continuous metrics use a paired t-test and binary metrics can use an exact
+McNemar test; `p` values are Holm-corrected across all configuration pairs
+within the metric. A significant winner receives one win, the loser one loss,
+and a non-significant pair gives half a win to each side. A configuration's
+per-metric rate is `(wins + 0.5 × ties) / (n_configs - 1)`; the final score is
+the weighted average of those rates. Resource efficiency is compared
+deterministically because it has no per-shot variance.
+
+Run it against the newest eval folder under `data/vision/`:
+
+```bash
+python3 scripts/plot_vision_eval.py --mode rank
+```
+
+Or select a specific run and weights file:
+
+```bash
+python3 scripts/plot_vision_eval.py --mode rank \
+    --root data/vision \
+    --eval-dir data/vision/vision_eval_<timestamp>_seed_<seed> \
+    --weights data/vision/weights.json \
+    --rank-out data/vision/ranking.csv \
+    --rank-json data/vision/ranking.json
+```
+
+Useful options (`--mode rank`; `--set`, `--weights`, `--cluster`,
+`--binary-test`, and `--labels-dir` also apply in `--mode all`):
+
+- `--set NAME=WEIGHT` overrides one weight without editing the JSON, for
+  example `--set latency=0` or `--set bearing_rmse=8`. Prefix efficiency
+  components with `eff:` and penalties with `penalty:`.
+- `--compare OTHER.json` prints the rank and score under a second weights file
+  beside the first ranking.
+- `--cluster scene` averages the three shots in each scene before testing, which
+  treats non-independent shots conservatively. `--binary-test mcnemar` uses the
+  exact McNemar test for binary metrics instead of a paired t-test.
+- `--labels-dir DIR` reads the per-configuration overlay CSVs from `DIR`
+  instead of `<run-dir>/labels`.
+- `--raw` prints the underlying metric values per configuration.
+- `--list-metrics` lists every metric, direction, subset, and efficiency
+  component; `--write-default-weights FILE` writes the built-in weights.
+
+The weights file has three sections:
+
+```json
+{
+  "metrics": {
+    "bearing_rmse_penalized": 5,
+    "distance_rmse_penalized": 6,
+    "bearing_mae_penalized": 4,
+    "distance_mae_penalized": 5,
+    "latency": 2,
+    "efficiency": 1
+  },
+  "penalties": {"distance_m": 2.0, "bearing_deg": 20.0},
+  "efficiency_components": {
+    "detector_cpu_percent_avg": 2,
+    "depth_cpu_percent_avg": 2,
+    "detector_ram_rss_mb_peak": 2,
+    "depth_ram_rss_mb_peak": 2,
+    "detector_gpu_utilization_percent_avg": 1
+  }
+}
+```
+
+`*_penalized` metrics score every shot: a shot the reviewer judged incorrect
+gets the fixed distance or bearing penalty, so correctness is built into the
+distance and bearing ranking. Metrics ending in `_correct` or `_detected` use
+only the applicable subset and compare configurations on the shots both got
+right. Append `@subset` to any metric to restrict it, such as
+`manual_accuracy@occluded` or `distance_mae@far`; run `--list-metrics` for the
+available subsets. Zero or missing weights turn a metric off, and weights are
+relative, so they do not need to sum to one.
 
 ## Experiment discipline
 
@@ -906,4 +1389,5 @@ them elsewhere.
    report beside the trial data.
 
 For planning experiments, use the
-[planning comparison guide](planning_comparison_guide.md).
+[planning comparison guide](planning_comparison_guide.md). That guide is a
+proposed workflow that was not tested.

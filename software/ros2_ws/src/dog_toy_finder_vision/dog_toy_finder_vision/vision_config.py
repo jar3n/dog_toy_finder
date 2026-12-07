@@ -4,8 +4,8 @@ The live node, capture tool, and offline evaluator read the same YAML file.
 It selects the vision pipeline and holds the calibrated intrinsics, baseline,
 valid depth range, and open-vocabulary detector settings.
 
-The path is normally supplied by ``scripts/full_system_eval.conf`` as
-``VISION_DETECTOR_CONFIG`` and forwarded through ``stereo_vision.launch.py``.
+The path is supplied to ``stereo_vision.launch.py`` as ``config_path`` (or by
+the ``VISION_DETECTOR_CONFIG`` environment variable).
 """
 
 import copy

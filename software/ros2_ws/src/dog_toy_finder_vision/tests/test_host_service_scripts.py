@@ -1,8 +1,8 @@
-"""Tests for the easy host-service stop scripts.
+"""Tests for the combined host-service stop script.
 
-The stop scripts must only kill the process recorded in their PID file, must
-tolerate a stale PID file, and must refuse to kill an unrelated process that
-happens to reuse a PID.
+The stop script must only kill the processes recorded in its PID files, tolerate
+a stale PID file, and refuse to kill an unrelated process that happens to reuse
+a PID. It must also keep going when one service cannot be stopped.
 """
 
 import os
@@ -28,28 +28,19 @@ def _spawn_fake_service(marker):
 
 
 class StopScriptTests(unittest.TestCase):
-    def _run_stop(self, script, pid_file):
+    def _run_stop(self, yolo_pid_file, stereo_pid_file):
         environment = dict(os.environ)
-        environment["DTF_YOLO_PID_FILE" if "yolo" in script else
-                     "DTF_STEREO_PID_FILE"] = str(pid_file)
+        environment["DTF_YOLO_PID_FILE"] = str(yolo_pid_file)
+        environment["DTF_STEREO_PID_FILE"] = str(stereo_pid_file)
         return subprocess.run(
-            [str(SCRIPTS / script)], env=environment, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            [str(SCRIPTS / "stop_host_vision_services.sh")],
+            env=environment, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, check=False)
 
-    def _stop_script_for(self, script, marker, env_key):
-        with tempfile.TemporaryDirectory() as directory:
-            pid_file = Path(directory) / "service.pid"
-            process = _spawn_fake_service(marker)
-            self.addCleanup(self._reap, process)
-            pid_file.write_text(str(process.pid))
-            environment = dict(os.environ)
-            environment[env_key] = str(pid_file)
-            result = subprocess.run(
-                [str(SCRIPTS / script)], env=environment, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertFalse(pid_file.exists())
-            self.assertIsNotNone(process.poll(), "fake service was not stopped")
+    def _start_fake(self, marker):
+        process = _spawn_fake_service(marker)
+        self.addCleanup(self._reap, process)
+        return process
 
     @staticmethod
     def _reap(process):
@@ -57,34 +48,67 @@ class StopScriptTests(unittest.TestCase):
             process.kill()
             process.wait()
 
-    def test_stop_yolo_script_stops_its_recorded_service(self):
-        self._stop_script_for("stop_yolo_service.sh", "yolo_service.py",
-                              "DTF_YOLO_PID_FILE")
+    def test_stops_both_recorded_services(self):
+        with tempfile.TemporaryDirectory() as directory:
+            yolo_pid_file = Path(directory) / "yolo.pid"
+            stereo_pid_file = Path(directory) / "stereo.pid"
+            yolo = self._start_fake("yolo_service.py")
+            stereo = self._start_fake("stereo_service.py")
+            yolo_pid_file.write_text(str(yolo.pid))
+            stereo_pid_file.write_text(str(stereo.pid))
 
-    def test_stop_stereo_script_stops_its_recorded_service(self):
-        self._stop_script_for("stop_stereo_service.sh", "stereo_service.py",
-                              "DTF_STEREO_PID_FILE")
+            result = self._run_stop(yolo_pid_file, stereo_pid_file)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(yolo_pid_file.exists())
+            self.assertFalse(stereo_pid_file.exists())
+            self.assertIsNotNone(yolo.poll(), "detector was not stopped")
+            self.assertIsNotNone(stereo.poll(), "depth service was not stopped")
+            self.assertIn("detector service stopped", result.stdout)
+            self.assertIn("stereo depth service stopped", result.stdout)
 
     def test_stale_pid_file_is_removed_without_error(self):
         with tempfile.TemporaryDirectory() as directory:
-            pid_file = Path(directory) / "service.pid"
-            pid_file.write_text("999999")
-            result = self._run_stop("stop_yolo_service.sh", pid_file)
+            yolo_pid_file = Path(directory) / "yolo.pid"
+            stereo_pid_file = Path(directory) / "stereo.pid"
+            yolo_pid_file.write_text("999999")
+
+            result = self._run_stop(yolo_pid_file, stereo_pid_file)
+
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("not running", result.stdout)
-            self.assertFalse(pid_file.exists())
+            self.assertFalse(yolo_pid_file.exists())
 
     def test_unrelated_process_is_not_killed(self):
-        process = _spawn_fake_service("some_other_program.py")
-        self.addCleanup(self._reap, process)
+        process = self._start_fake("some_other_program.py")
         with tempfile.TemporaryDirectory() as directory:
-            pid_file = Path(directory) / "service.pid"
-            pid_file.write_text(str(process.pid))
-            result = self._run_stop("stop_yolo_service.sh", pid_file)
+            yolo_pid_file = Path(directory) / "yolo.pid"
+            stereo_pid_file = Path(directory) / "stereo.pid"
+            yolo_pid_file.write_text(str(process.pid))
+
+            result = self._run_stop(yolo_pid_file, stereo_pid_file)
+
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("refusing to stop", result.stderr)
             self.assertIsNone(process.poll(), "unrelated process was killed")
-            self.assertTrue(pid_file.exists())
+            self.assertTrue(yolo_pid_file.exists())
+
+    def test_other_service_is_stopped_when_one_refuses(self):
+        unrelated = self._start_fake("some_other_program.py")
+        stereo = self._start_fake("stereo_service.py")
+        with tempfile.TemporaryDirectory() as directory:
+            yolo_pid_file = Path(directory) / "yolo.pid"
+            stereo_pid_file = Path(directory) / "stereo.pid"
+            yolo_pid_file.write_text(str(unrelated.pid))
+            stereo_pid_file.write_text(str(stereo.pid))
+
+            result = self._run_stop(yolo_pid_file, stereo_pid_file)
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("refusing to stop", result.stderr)
+            self.assertIsNone(unrelated.poll(), "unrelated process was killed")
+            self.assertIsNotNone(stereo.poll(), "depth service was not stopped")
+            self.assertFalse(stereo_pid_file.exists())
 
 
 if __name__ == "__main__":

@@ -32,11 +32,10 @@ Run inside the ROS 2 container:
 ``pipeline`` key, then ``stereo-net``. The committed defaults select
 ``stereo-net`` with ``grounding_dino`` + ``fast_foundation_stereo``.
 ``triangulation`` sends rectified
-JPEGs to the host-side detector service (``scripts/start_yolo_service.sh``).
-``stereo-net`` detects in the left image only and asks the host dense-stereo
-service (``scripts/start_stereo_service.sh``) for depth. Torch, models, and
-weights run
-on the computer, never in this container.
+JPEGs to the host-side detector service. ``stereo-net`` detects in the left
+image only and asks the host dense-stereo service for depth. Both services are
+started with ``scripts/start_host_vision_services.sh``. Torch, models, and
+weights run on the computer, never in this container.
 
 Camera geometry is read from ``config_path`` (``vision_detectors.yaml`` by
 default). The ``width``/``height``/``baseline`` and per-eye

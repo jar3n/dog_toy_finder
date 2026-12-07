@@ -138,26 +138,6 @@ class MapWebServerTests(unittest.TestCase):
         topics = [topic for _, topic, _ in self.node.subscriptions]
         self.assertIn("/map_searched", topics)
 
-    def test_subscribes_to_frontier_target(self):
-        topics = [topic for _, topic, _ in self.node.subscriptions]
-        self.assertIn("/frontier_target", topics)
-
-    def test_frontier_json_falls_back_to_null(self):
-        handler, payload = self._get("/frontier.json")
-        self.assertEqual(handler.status, 200)
-        self.assertIsNone(payload["frontier"])
-
-    def test_frontier_json_serves_latest_message(self):
-        pose = types.SimpleNamespace(
-            position=types.SimpleNamespace(x=1.5, y=-2.25))
-        self.node.on_frontier(types.SimpleNamespace(poses=[pose]))
-        _, payload = self._get("/frontier.json")
-        self.assertEqual(payload["frontier"], {"x": 1.5, "y": -2.25})
-
-        self.node.on_frontier(types.SimpleNamespace(poses=[]))
-        _, payload = self._get("/frontier.json")
-        self.assertIsNone(payload["frontier"])
-
     def test_sources_json_falls_back_to_zeros(self):
         handler, payload = self._get("/sources.json")
         self.assertEqual(handler.status, 200)

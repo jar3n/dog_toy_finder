@@ -32,17 +32,9 @@ new files still need a build.
 
 ## Run
 
-The quickest path is the launcher, which reads per-run values from
-`scripts/full_system_eval.conf`. Camera geometry is read from
-`dog_toy_finder_vision/config/vision_detectors.yaml` when that config is
-sourced:
-
-```bash
-/workspace/scripts/launch_all.sh
-/workspace/scripts/launch_all.sh --manual     # plus keyboard drive
-```
-
-Individual pieces:
+Run the stack from the instructions in
+[docs/setup/install.md](../../docs/setup/install.md#7-start-the-ros-2-stack).
+Each component gets its own terminal inside the `ros2` container.
 
 ```bash
 ros2 launch dog_toy_finder_bringup robot.launch.py
@@ -54,9 +46,9 @@ ros2 run dog_toy_finder_motion mover_test straight 0.5
 ros2 run dog_toy_finder_motion manual_drive
 ```
 
-The vision pipeline is selected with the `pipeline` launch arg, `VISION_PIPELINE`
-in `scripts/full_system_eval.conf`, or the top-level `pipeline` key in
-`dog_toy_finder_vision/config/vision_detectors.yaml`. `triangulation` triangulates
+The vision pipeline is selected with the `pipeline` launch arg (or the
+`VISION_PIPELINE` environment variable, or the top-level `pipeline` key in
+`dog_toy_finder_vision/config/vision_detectors.yaml`). `triangulation` triangulates
 detections from both eyes; `stereo-net` detects in the left eye only and reads depth
 from a dense stereo map. Both run their models on the host (see the
 [`dog_toy_finder_vision` README](src/dog_toy_finder_vision/README.md)).
