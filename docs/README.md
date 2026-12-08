@@ -2,15 +2,10 @@
 
 - [`setup/install.md`](setup/install.md) - toolchains, Docker image, firmware
   builds, flashing, and first run.
-- [`setup/full_system_test.md`](setup/full_system_test.md) - full test and
-  evaluation flow: flashing, bringup, manual drive, search modes, map viewer,
-  reset, metrics, and tests.
-- [`setup/vision_comparison_guide.md`](setup/vision_comparison_guide.md) -
+- [`comparisons/vision_comparison_guide.md`](comparisons/vision_comparison_guide.md) -
   step-by-step capture-first comparison of the two vision pipelines.
-- [`setup/planning_comparison_guide.md`](setup/planning_comparison_guide.md) -
-  step-by-step live ROSA planning-model comparison.
-- [`setup/llm_comparison_guide.md`](setup/llm_comparison_guide.md) - index of
-  both comparison guides and their shared trial tools.
+- [`comparisons/planning_comparison_guide.md`](comparisons/planning_comparison_guide.md) -
+  proposed live ROSA planning-model comparison (not tested).
 
 Other reference material lives next to the code:
 

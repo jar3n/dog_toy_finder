@@ -83,7 +83,7 @@ def load_detector(config, model=None):
                 raise ImportError(
                     "The host detector service needs ultralytics >= 8.4 for "
                     "YOLO-World/YOLOE-26. Install it with "
-                    "scripts/start_yolo_service.sh") from error
+                    "scripts/start_host_vision_services.sh") from error
             loaded = YOLOE(path) if backend == YOLOE_26 else YOLO(path)
             if device:
                 loaded.to(device)
@@ -96,7 +96,7 @@ def load_detector(config, model=None):
                 raise ImportError(
                     "The host detector service needs transformers and torch "
                     "for Grounding DINO. Install them with "
-                    "scripts/start_yolo_service.sh") from error
+                    "scripts/start_host_vision_services.sh") from error
             processor = AutoProcessor.from_pretrained(path)
             network = AutoModelForZeroShotObjectDetection.from_pretrained(path)
             network.to(device or "cpu")

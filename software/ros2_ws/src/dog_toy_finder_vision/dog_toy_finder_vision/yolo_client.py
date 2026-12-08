@@ -67,7 +67,8 @@ def configure(config):
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         raise RuntimeError(
             "Cannot reach the YOLO detector service at %s to configure it. "
-            "Start it with ./scripts/start_yolo_service.sh (%s)"
+            "Start the host vision services with "
+            "./scripts/start_host_vision_services.sh (%s)"
             % (url, error)) from error
     if not isinstance(body, dict) or not body.get("ok"):
         raise RuntimeError("YOLO detector service at %s returned %r on "
@@ -102,8 +103,9 @@ def _post_detect(jpegs, classes, config, include_depth_samples):
             % (url, error.code, detail)) from error
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         raise RuntimeError(
-            "Cannot reach the YOLO detector service at %s. Start it on the "
-            "computer with ./scripts/start_yolo_service.sh (%s)"
+            "Cannot reach the YOLO detector service at %s. Start the host "
+            "vision services on the computer with "
+            "./scripts/start_host_vision_services.sh (%s)"
             % (url, error)) from error
 
 

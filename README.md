@@ -44,8 +44,8 @@ depth).
 | `software/rosa_agent/` | ROSA agent, tools, prompts, tests | [README](software/rosa_agent/README.md) |
 | `tests_e2e/` | End-to-end search tests against a fake robot and scripted vision | [README](tests_e2e/README.md) |
 | `docker/` | Containers: `ros2`, `microros_builder`, and the micro-ROS agent | [README](docker/README.md) |
-| `scripts/` | Setup, launcher, manual drive, vision test, E2E runner | |
-| `docs/` | Install and full-system test/evaluation guides | [README](docs/README.md) |
+| `scripts/` | Setup, calibration, vision test, E2E runner | |
+| `docs/` | Install and experiment guides | [README](docs/README.md) |
 | `data/` | Generated vision and planning comparison trials | [README](data/README.md) |
 | `hardware/` | Text wiring reference and pin summary | [Wiring](hardware/wiring.md) |
 
@@ -57,7 +57,7 @@ depth).
 | `dog_toy_finder_odometry` | `/joint_states` -> `/wheel/odom` | [README](software/ros2_ws/src/dog_toy_finder_odometry/README.md) |
 | `dog_toy_finder_motion` | Closed-loop moves, `cmd_vel_mux`, manual keyboard drive, `mover_test` | [README](software/ros2_ws/src/dog_toy_finder_motion/README.md) |
 | `dog_toy_finder_vision` | Stereo rectification, selectable vision pipeline behind `/vision/ask`, capture-first `vision_capture`/`vision_eval` | [README](software/ros2_ws/src/dog_toy_finder_vision/README.md) |
-| `dog_toy_finder_mapping` | Occupancy map, toy markers, browser map server | [README](software/ros2_ws/src/dog_toy_finder_mapping/README.md) |
+| `dog_toy_finder_mapping` | Occupancy map,  browser map server | [README](software/ros2_ws/src/dog_toy_finder_mapping/README.md) |
 | `dog_toy_finder_planning` | Autonomous search planner + path utilities | [README](software/ros2_ws/src/dog_toy_finder_planning/README.md) |
 | `dog_toy_finder_diagnostics` | Sensor/camera heartbeat monitor with logged failures | [README](software/ros2_ws/src/dog_toy_finder_diagnostics/README.md) |
 | `dog_toy_finder_data` | Dataset collection plus LLM vision/planning comparison trials | [README](software/ros2_ws/src/dog_toy_finder_data/README.md) |
@@ -120,12 +120,24 @@ pipeline's whole matrix, and repeatable `--detector` / `--depth-model` flags
 restrict it. Every run also writes annotated JPEGs showing the selected
 detection box/centre on each saved shot (plus the operator bearing on the left
 eye), so model localisations can be verified visually; use `--no-overlays` to
-skip them or `--overlays-dir` to move them.
+skip them or `--overlays-dir` to move them. Review those overlays with
+`scripts/review_vision_overlays.py` to label each selected object yes/no; the
+per-model CSVs in the eval folder's `labels/` feed `scripts/plot_vision_eval.py`
+as a separate manual localisation-accuracy panel alongside the automated metrics.
+That script also writes pairwise significance tables, effect panels,
+summary bars, rankings, and heatmaps so every configuration can be compared
+against every other on the paired shots. Its weighted significant-only ranking
+scores significant pairwise wins with the metric weights in
+`data/vision/weights.json` (or the script's defaults) and writes
+`weighted_ranking.csv`, `weighted_ranking.json`, and `weighted_ranking.png`
+beside the plots. The same script's `--mode rank` refreshes
+`data/vision/ranking.csv`, and `--mode accuracy` refreshes
+`data/vision/accuracy.png`.
 
 ## Running the full system
 
-See [docs/setup/full_system_test.md](docs/setup/full_system_test.md) for
-flashing, the complete evaluation flow, and reset instructions, and
+See [docs/setup/install.md](docs/setup/install.md) for
+flashing, the complete evaluation flow, and running the ROS2 stack, and
 [docs/setup/camera_calibration.md](docs/setup/camera_calibration.md) for stereo
 intrinsics and baseline calibration.
 
@@ -134,59 +146,8 @@ Quick start (host):
 ```bash
 cd docker
 docker compose build
-docker compose up -d micro_ros_agent
-docker compose run --rm ros2
-```
-
-The `ros2` image has only Pillow (to convert ROS images to JPEG); detector and
-dense-stereo inference run on the computer, not in Docker. Start the host vision
-services in the background once with `./scripts/start_host_vision_services.sh`
-(or start them individually with `./scripts/start_yolo_service.sh` and
-`./scripts/start_stereo_service.sh`). On first run they create a local venv,
-install CPU torch/ultralytics/transformers, and download all supported weights.
-No model variable is needed: `vision_node` selects its live backend with
-`POST /configure` using `open_vocab.detector` and `stereo-net.model` in
-`software/ros2_ws/src/dog_toy_finder_vision/config/vision_detectors.yaml`,
-while offline `vision_eval` sweeps every supported backend unless filters are
-given.
-Stop both services with `./scripts/stop_host_vision_services.sh`. No vision
-Ollama server is needed; Ollama is used separately by the ROSA planner.
-
-Inside the container:
-
-```bash
-cd /workspace/software/ros2_ws
-colcon build --symlink-install
-source install/setup.bash
-
-# launch the whole stack in Konsole split panes (tmux fallback):
-/workspace/scripts/launch_all.sh
-# same, plus a keyboard manual-drive window (W/A/S/D):
-/workspace/scripts/launch_all.sh --manual
-# stop everything: Ctrl+C in the launch_all.sh terminal
-```
-
-Per-run launch values (camera URLs, vision pipeline choice and detector name,
-map size, search target, CSV paths, manual-drive speeds) come from
-`scripts/full_system_eval.conf`. Camera geometry is the one exception: that is
-read from `vision_detectors.yaml` when the config is sourced, so there is no
-second copy to keep in sync. Edit those files, pass another config file, or
-override a value in the environment:
-
-```bash
-WEBMAP_PORT=9000 ./scripts/launch_all.sh
-```
-
-Or run components individually:
-
-```bash
-ros2 launch dog_toy_finder_bringup robot.launch.py
-ros2 launch dog_toy_finder_vision stereo_vision.launch.py \
-    left_url:=http://esp32cam-left.local/capture \
-    right_url:=http://esp32cam-right.local/capture
-ros2 launch dog_toy_finder_mapping mapping.launch.py
-ros2 run dog_toy_finder_mapping map_webserver   # live map (prints its URL; Save PNG works there)
-cd /workspace/software/rosa_agent && python3 -m rosa_agent
+docker compose up -d micro_ros_agent ros2
+docker exec -it -u dockeruser ros2 bash
 ```
 
 Test the vision pipeline without ROSA:
@@ -194,12 +155,6 @@ Test the vision pipeline without ROSA:
 ```bash
 python3 /workspace/scripts/vision_test.py "red ball"
 ```
-
-## Building firmware
-
-- Pico: `firmware/scripts/pico_build/build.sh` -> UF2 in
-  `firmware/pico_microros/build/artifacts/`.
-- ESP32-CAM: `cd firmware/esp_cam && pio run -e esp32cam_left` (and `_right`).
 
 ## Testing
 
@@ -214,12 +169,12 @@ cd /workspace/software/ros2_ws/src/dog_toy_finder_motion && python3 -m unittest 
 /workspace/scripts/run_e2e_tests.sh
 ```
 
-## Flashing
+## Performing the Experiments
 
-See [docs/setup/full_system_test.md](docs/setup/full_system_test.md) for flashing
-the Pico (UF2) and both ESP32-CAM eyes, plus Wi-Fi configuration.
+Refer to [docs/comparisons/vision_comparison_guide.md](docs/comparisons/vision_comparison_guide.md) to run the experiment for comparing stereo vision pipeline configurations.
 
+The planner comparison experiment was not tested, so the [planning comparison guide](docs/comparisons/planning_comparison_guide.md) is a proposed plan rather than a verified procedure. Use it as a starting point if you want to run the experiment.
 
 ## AI Disclosure
 
-This code was written using freely available models in OpenCode and the Zed Editor. Models used include Big Pickle, Beam Free, Flint 40B Free, and Crouton Alpha Free.
+This code was written with the help of freely available models in OpenCode and the Zed Editor. Models used include Big Pickle, Beam Free, Flint 40B Free, and Crouton Alpha Free.

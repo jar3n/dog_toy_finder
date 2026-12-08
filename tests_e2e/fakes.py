@@ -17,7 +17,7 @@ import math
 import threading
 
 import rclpy
-from geometry_msgs.msg import PoseArray, Twist
+from geometry_msgs.msg import Twist
 from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
@@ -77,8 +77,9 @@ class FakeMap(Node):
     """Publishes a certain-free corridor plus IR/depth obstacle cells.
 
     ``/map`` now carries occupancy probability, so the obstacle cell is 100.
-    The provenance goes on ``/map_sources`` as 85 (multi-sensor agreement) for
-    the viewer's overlay.
+    The free corridor is marked as depth-observed free space (65) so
+    ``find_open_space()`` has a target, and the obstacle cell is 85
+    (multi-sensor agreement) for the viewer's overlay.
     """
 
     RESOLUTION = 0.05
@@ -133,6 +134,7 @@ class FakeMap(Node):
                 row, col = self._cell(x, y)
                 if 0 <= row < self.HEIGHT and 0 <= col < self.WIDTH:
                     data[row * self.WIDTH + col] = 0
+                    sources[row * self.WIDTH + col] = 65  # depth-observed free
         if self.ir_blocked:
             hit_x = self.pose[0] + self.DEPTH_HIT_RANGE * math.cos(self.pose[2])
             hit_y = self.pose[1] + self.DEPTH_HIT_RANGE * math.sin(self.pose[2])
@@ -145,22 +147,6 @@ class FakeMap(Node):
         source_msg = Int8MultiArray()
         source_msg.data = sources
         self.source_pub.publish(source_msg)
-
-
-class FakeFrontier(Node):
-    """Records the latest /frontier_target coordinate published by ROSA."""
-
-    def __init__(self, node_name="fake_frontier"):
-        super().__init__(node_name)
-        self.latest = None
-        self.count = 0
-        self.create_subscription(PoseArray, "/frontier_target", self.on_target,
-                                 qos_profile_sensor_data)
-
-    def on_target(self, msg):
-        self.latest = ([(pose.position.x, pose.position.y)
-                        for pose in msg.poses] or None)
-        self.count += 1
 
 
 class FakeVision(Node):

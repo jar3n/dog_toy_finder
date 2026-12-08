@@ -12,9 +12,9 @@ ROS client chooses the backend with ``POST /configure``: ``lite_any_stereo``,
 ``fast_foundation_stereo``, or ``rt_igevpp``. ``DEPTH_MODEL`` / ``--model`` are
 optional overrides for running the HTTP service directly.
 
-Usage (see scripts/start_stereo_service.sh for venv/weight setup)::
+Usage (see scripts/start_host_vision_services.sh for venv/weight setup)::
 
-    ./scripts/start_stereo_service.sh
+    ./scripts/start_host_vision_services.sh
 
 Endpoints::
 

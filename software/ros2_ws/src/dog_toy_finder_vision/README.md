@@ -87,9 +87,9 @@ The node reads the same YAML file:
 software/ros2_ws/src/dog_toy_finder_vision/config/vision_detectors.yaml
 ```
 
-The path is set once in `scripts/full_system_eval.conf` as
-`VISION_DETECTOR_CONFIG` and forwarded through the launch file. Put your
-measured camera values there:
+The default path is passed to `stereo_vision.launch.py` with
+`config_path:=...`; the launch file and the offline capture/eval tools read the
+same YAML. Put your measured camera values there:
 
 - `pipeline` — live `/vision/ask` pipeline: `stereo-net` (default) or
   `triangulation`; offline `vision_eval` runs both unless `--pipeline` is passed
@@ -118,14 +118,14 @@ measured camera values there:
 - `camera.depth_min_m`, `depth_max_m` — valid metric depth range
 - `camera.{left,right}_rectified_topic` — detector image inputs
 
-`full_system_eval.conf` reads `camera.width`, `height`, `baseline_m`, and both
-eyes' intrinsic values from this YAML into the launch arguments, so edit them
-here only. The defaults are placeholders until you calibrate the cameras.
+`stereo_vision.launch.py` reads `camera.width`, `height`, `baseline_m`, and
+both eyes' intrinsic values from this YAML into its launch arguments, so edit
+them here only. The defaults are placeholders until you calibrate the cameras.
 
 `scripts/calibrate_stereo.py` can also save both eyes' `K` matrices and the
 solved relative rotation to a JSON file. Pass it as
-`calibration_file:=...` (or set `STEREO_CALIBRATION_FILE` before sourcing
-`full_system_eval.conf`) to publish independent per-eye `K/D/R/P` through
+`calibration_file:=...` (or export `STEREO_CALIBRATION_FILE`) to publish
+independent per-eye `K/D/R/P` through
 `CameraInfo`. Without it, the camera node publishes each eye's configured
 rectified intrinsics with identity rectification.
 
@@ -173,23 +173,25 @@ without the `depth_map` field.
 ## Triangulation pipeline
 
 `triangulation` sends both rectified JPEGs and the text target to a detector
-service running **on the computer**, not in the ROS container. Start it once in
-the background from the repository root:
+service running **on the computer**, not in the ROS container. Start both host
+services once in the background from the repository root:
 
 ```bash
-./scripts/start_yolo_service.sh
+./scripts/start_host_vision_services.sh
 ```
 
+`triangulation` uses only the detector; the depth service waits unconfigured.
 One detector runs at a time. The script creates `software/host_vision/.venv`,
 installs CPU torch/ultralytics/transformers, prepares all supported weights
 (`yolov8s-world.pt`, `yoloe-26s-seg.pt`, and
-`IDEA-Research/grounding-dino-tiny`), and serves `POST /detect` on
-`http://localhost:5006` (host networking lets the container reach it). The
-service starts with **no** model selected: `vision_node` / `vision_eval` send
-`open_vocab.detector` with `POST /configure` (`yolo_world`, `yoloe_26`, or
-`grounding_dino`) before the first detection. `GET /health` reports `configured`
-and `loaded` flags plus the selected detector and model name. Stop the service
-with `./scripts/stop_yolo_service.sh`.
+`IDEA-Research/grounding-dino-tiny`), and starts the detector service, which
+serves `POST /detect` on `http://localhost:5006` (host networking lets the
+container reach it). The service starts with **no** model selected:
+`vision_node` / `vision_eval` send `open_vocab.detector` with `POST /configure`
+(`yolo_world`, `yoloe_26`, or `grounding_dino`) before the first detection.
+`GET /health` reports `configured` and `loaded` flags plus the selected detector
+and model name. Stop both services with
+`./scripts/stop_host_vision_services.sh`.
 
 The service detects the text target independently in each eye. It uses each
 model's own output for the centre: **YOLOE-26-seg** returns instance masks, so
@@ -234,12 +236,8 @@ Each answer uses this schema:
 
 `stereo-net` reuses the **same detector service** as `triangulation`, but calls
 `POST /detect` with a single rectified left image and
-`include_depth_samples: true`. A second host service computes a dense disparity
-map from the full pair; start it once in the background from the repository root:
-
-```bash
-./scripts/start_stereo_service.sh
-```
+`include_depth_samples: true`. The second host service started by the same
+command computes a dense disparity map from the full pair.
 
 One depth model runs at a time:
 
@@ -251,13 +249,13 @@ One depth model runs at a time:
 
 The script creates the same `software/host_vision/.venv`, clones each upstream
 repository over HTTPS into `software/host_vision/models/repos/`, and downloads
-weights from Hugging Face (no file-sharing drives). It serves `POST /depth` on
-`http://localhost:5007` and `GET /health` (which reports `configured`, `loaded`,
-and the selected model). The service starts with no model selected; the client
-sends `stereo-net.model` with `POST /configure`. The container reaches it via
-`STEREO_SERVICE_URL` (default `http://localhost:5007`, also settable through
-`stereo-net.service_url`). Stop the service with
-`./scripts/stop_stereo_service.sh`.
+weights from Hugging Face (no file-sharing drives). The depth service serves
+`POST /depth` on `http://localhost:5007` and `GET /health` (which reports
+`configured`, `loaded`, and the selected model). The service starts with no
+model selected; the client sends `stereo-net.model` with `POST /configure`. The
+container reaches it via `STEREO_SERVICE_URL` (default
+`http://localhost:5007`, also settable through `stereo-net.service_url`). Stop
+both services with `./scripts/stop_host_vision_services.sh`.
 
 Host-only environment variables consumed by the depth service when a client
 configures it (normally set by the start script):
@@ -475,9 +473,11 @@ unless `--seed` is given, and the seed, `shot_order`, `scene_order`,
 the order can be reproduced. `--capture` accepts either one shot
 directory or a whole scene
 directory. Other useful flags include `--pilot`, `--run-id`, `--limit`, and
-`--seed`. See
+`--seed`. After reviewing the overlays, `scripts/plot_vision_eval.py` writes
+the comparison plots and the weighted significant-only pairwise ranking
+(`weighted_ranking.csv`, `.json`, `.png`) from `data/vision/weights.json`. See
 the
-[vision comparison guide](../../../../docs/setup/vision_comparison_guide.md)
+[vision comparison guide](../../../../docs/comparisons/vision_comparison_guide.md)
 for the full experiment workflow.
 
 ## Run

@@ -1,15 +1,15 @@
 """ROSA search E2E tests (fake robot + scripted vision).
 
-Stubs the LangChain `tool` decorator so the six tool functions import without
+Stubs the LangChain `tool` decorator so the seven tool functions import without
 the full LangChain/ROSA stack, then drives the real RobotSession, Mover, and
 VisionSession through fake ROS nodes.
 
   MODE=check  one toy seen; check_for_toy only reports its position relative to
               the robot without moving, then the motion primitives approach it
   MODE=multi  a labelled toy from a comma-separated target list
-  MODE=none   no toy visible; find_farthest_frontier() reports the farthest
-              fixed frontier, the agent drives to it with primitives, then
-              checks again
+  MODE=none   no toy visible; find_open_space() reports a nearby depth-observed
+              free area, the agent drives to it with primitives, then checks
+              again
 
     MODE=check ROSA_REQUIRE_APPROVAL=0 python3 tests_e2e/rosa_search.py
 """
@@ -38,7 +38,6 @@ import rclpy
 from rclpy.executors import SingleThreadedExecutor
 
 from fakes import (
-    FakeFrontier,
     FakeMap,
     FakeRobot,
     FakeVision,
@@ -89,7 +88,6 @@ rclpy.init()
 # Simulate the toy touching the forward IR sensor on the first forward move.
 robot_driver = FakeRobot(ir_block_on_forward=MODE in ("check", "multi"))
 fake_map = FakeMap()
-frontier_display = FakeFrontier()
 if MODE == "multi":
     vision = FakeVisionPerTarget({TARGET: ANSWERS})
 else:
@@ -97,7 +95,6 @@ else:
 ex = SingleThreadedExecutor()
 ex.add_node(robot_driver)
 ex.add_node(fake_map)
-ex.add_node(frontier_display)
 ex.add_node(vision)
 threading.Thread(target=ex.spin, daemon=True).start()
 time.sleep(0.5)
@@ -118,32 +115,17 @@ check("toy check did not drive", math.hypot(pose[0], pose[1]) < 0.1)
 
 if MODE == "none":
     check("no toy visible", "no toy visible" in out)
-    check("toy check requested frontier query",
-          "find_farthest_frontier()" in out)
-    frontier_out = tools.find_farthest_frontier()
-    print("find_farthest_frontier ->", frontier_out[:300], flush=True)
-    check("frontier reported", "Farthest frontier at" in frontier_out)
-    check("frontier query did not drive", "The robot did not move" in frontier_out
+    open_out = tools.find_open_space()
+    print("find_open_space ->", open_out[:300], flush=True)
+    check("open space reported", "Depth-observed open space" in open_out)
+    check("open-space query did not drive",
+          "The robot did not move" in open_out
           and math.hypot(*session.mover.pose()[:2]) < 0.1)
-    time.sleep(0.2)
-    snapshot = dict(tools._TOOL_STATE["frontier"])
-    check("frontier coordinate published for the map viewer",
-          frontier_display.latest and len(frontier_display.latest) == 1)
-    shown = frontier_display.latest[0]
-    check("displayed frontier is the reported target",
-          shown == (snapshot["x"], snapshot["y"]))
 
     out = tools.forward("0.3")
     print("primitive drive ->", out[:200], flush=True)
-    check("primitive drove toward frontier",
+    check("primitive drove toward open space",
           math.hypot(*session.mover.pose()[:2]) > 0.1)
-
-    again = tools.find_farthest_frontier()
-    print("find_farthest_frontier again ->", again[:300], flush=True)
-    check("frontier target stayed fixed while the robot moved",
-          "Continuing to the saved farthest-frontier snapshot" in again)
-    time.sleep(0.2)
-    check("displayed frontier stayed fixed", frontier_display.latest == [shown])
 
     out = tools.check_for_toy(TARGET)
     print("second check ->", out[:300], flush=True)
@@ -174,7 +156,7 @@ else:
           math.hypot(*session.mover.pose()[:2]) > 0.02)
     check("toy approach used only primitives", vision.count == 1)
 
-print("PASS ROSA six-tool scenario (%s)" % MODE, flush=True)
+print("PASS ROSA seven-tool scenario (%s)" % MODE, flush=True)
 ex.shutdown()
 close_robot()
 close_vision()

@@ -67,7 +67,7 @@ class RobotSession:
         )
 
     def _on_grid(self, msg: OccupancyGrid) -> None:
-        """Store the latest occupancy map for frontier reporting."""
+        """Store the latest occupancy map for open-space reporting."""
         with self._grid_lock:
             self._grid = msg
             self._grid_time = time.time()

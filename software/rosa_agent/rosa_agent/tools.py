@@ -409,7 +409,7 @@ def find_open_space() -> str:
     depth/vision free-space evidence and low occupancy. It does not move the
     robot; it only reports the target's relative bearing/distance and suggested
     turn/forward primitives. Prefer this when the robot needs somewhere open to
-    look around, instead of driving toward unknown frontiers.
+    look around instead of exploring unknown space.
     """
     robot, error = _ready_or_error()
     if error is not None:

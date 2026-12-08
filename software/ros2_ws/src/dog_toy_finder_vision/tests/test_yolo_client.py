@@ -83,7 +83,7 @@ class ConfigureTests(unittest.TestCase):
                 yolo_client.configure(self.config)
         message = str(context.exception)
         self.assertIn("http://host:5006/configure", message)
-        self.assertIn("start_yolo_service.sh", message)
+        self.assertIn("start_host_vision_services.sh", message)
 
 
 class DetectTests(unittest.TestCase):
@@ -131,7 +131,7 @@ class DetectTests(unittest.TestCase):
                 yolo_client.detect(b"l", b"r", ["red ball"], self.config)
         message = str(context.exception)
         self.assertIn("http://host:5006/detect", message)
-        self.assertIn("start_yolo_service.sh", message)
+        self.assertIn("start_host_vision_services.sh", message)
 
     def test_invalid_response_is_rejected(self):
         with mock.patch.object(yolo_client.urllib.request, "urlopen",

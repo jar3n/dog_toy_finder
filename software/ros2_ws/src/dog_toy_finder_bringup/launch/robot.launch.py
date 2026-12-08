@@ -32,9 +32,8 @@ Common overrides:
     ... camera_forward_offset:=0.12 camera_baseline:=0.0496
     ... camera_above_imu:=0.045 ir_below_imu:=0.0075
 
-All launch arguments (bringup, stereo, vision, mapping, web map, and the ROSA
-environment) are collected in `scripts/full_system_eval.conf` for full-system
-evaluation runs; `scripts/launch_all.sh` reads that file.
+Pass any of these arguments directly on the launch command line; the
+full-system bring-up is documented in `docs/setup/install.md`.
 """
 
 import math

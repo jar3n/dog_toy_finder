@@ -16,9 +16,10 @@ One model runs at a time, selected with ``DEPTH_MODEL`` or ``--model``:
     IGEV++ real-time configuration (six GRU iterations, ``core_rt`` network).
 
 All weights are resolved from local files prepared by
-``scripts/start_stereo_service.sh``. That script uses HTTPS git checkouts and
-Hugging Face only; it never downloads from a file-sharing drive. Heavy imports
-are lazy so ``--help``, health checks, and tests need no torch or checkpoints.
+``scripts/start_host_vision_services.sh``. That script uses HTTPS git checkouts
+and Hugging Face only; it never downloads from a file-sharing drive. Heavy
+imports are lazy so ``--help``, health checks, and tests need no torch or
+checkpoints.
 Tests can inject a fake model with ``load_model(config, model=fake)``.
 """
 
@@ -153,7 +154,7 @@ def _require_repo(name, config=None):
     if not repo.is_dir():
         raise FileNotFoundError(
             "Dense stereo source for %s not found at %s. Run "
-            "./scripts/start_stereo_service.sh first (or set %s)."
+            "./scripts/start_host_vision_services.sh first (or set %s)."
             % (name, repo, REPO_ENV[name]))
     resolved = str(repo.resolve())
     if _ACTIVE_REPO and _ACTIVE_REPO != resolved:
@@ -170,7 +171,7 @@ def _require_weights(path):
     if not path.is_file() or path.stat().st_size == 0:
         raise FileNotFoundError(
             "Dense stereo checkpoint not found at %s. Run "
-            "./scripts/start_stereo_service.sh (or set the model's weights "
+            "./scripts/start_host_vision_services.sh (or set the model's weights "
             "environment variable) before starting the service." % path)
     return str(path)
 
@@ -244,7 +245,7 @@ def load_model(config, model=None):
     except ImportError as error:  # pragma: no cover - host venv dependency
         raise ImportError(
             "The host stereo service needs torch. Install it with "
-            "scripts/start_stereo_service.sh") from error
+            "scripts/start_host_vision_services.sh") from error
     torch.autograd.set_grad_enabled(False)
 
     if name == LITE_ANY_STEREO:

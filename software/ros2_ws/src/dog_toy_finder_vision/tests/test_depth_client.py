@@ -67,7 +67,7 @@ class ConfigureTests(unittest.TestCase):
                 depth_client.configure(self.config)
         message = str(context.exception)
         self.assertIn("http://host:5007/configure", message)
-        self.assertIn("start_stereo_service.sh", message)
+        self.assertIn("start_host_vision_services.sh", message)
 
 
 class SampleTests(unittest.TestCase):

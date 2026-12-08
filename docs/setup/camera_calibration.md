@@ -37,14 +37,13 @@ its system `cv2` does not import with the image's NumPy 2. Do not try to run
 | Full per-eye calibration | (not needed) | `calibration_file:=` |
 | Valid depth window | `camera.depth_min_m`, `camera.depth_max_m` | (not present) |
 
-The detector YAML is the single source of truth. When `launch_all.sh` sources
-`scripts/full_system_eval.conf`, that config reads these values from the YAML
-into `IMAGE_WIDTH`, `CAMERA_LEFT_FX`, `CAMERA_RIGHT_CX`, `STEREO_BASELINE`, etc.
-and forwards them as launch arguments. `vision_capture` and `vision_eval` read
-the same YAML, so live geometry and offline scoring cannot drift apart. An
-explicit launch argument or an exported environment variable still overrides a
-value for a single run. Detection and bearing always use the left eye because
-both pipelines detect in the rectified left image.
+The detector YAML is the single source of truth. `stereo_vision.launch.py`
+reads these values from the YAML into its launch arguments (`width`, `height`,
+`baseline`, and each eye's `fx`/`fy`/`cx`/`cy`). `vision_capture` and
+`vision_eval` read the same YAML, so live geometry and offline scoring cannot
+drift apart. An explicit launch argument or an exported environment variable
+still overrides a value for a single run. Detection and bearing always use the
+left eye because both pipelines detect in the rectified left image.
 
 ## 1. Prepare the host calibration environment
 
@@ -100,17 +99,18 @@ right JPEGs. Check that both eyes show the full board with no glare, blur, or
 clipped corners, then press Enter to accept, `r` to recapture that pair, or `q`
 to quit. Set `DTF_CALIB_PREVIEW=0` to disable the preview on a headless host.
 
-To recapture one numbered pose, use `scripts/capture_one_pair.sh 4` for pair 4,
-or `scripts/capture_one_pair.sh 9 /path/to/dir` for pair 9 in another directory.
-The number matches the table below; the script overwrites that pair's JPEGs and
-uses the same camera URL and preview settings.
+To recapture one numbered pose, add `--pair`; use
+`scripts/capture_calibration_pairs.sh --pair 4` for pair 4, or
+`scripts/capture_calibration_pairs.sh --pair 9 /path/to/dir` for pair 9 in
+another directory. The number matches the table below; the script overwrites
+that pair's JPEGs and uses the same camera URL and preview settings.
 
 If a pair needs a different distance or tilt, pass overrides:
 
 ```bash
-scripts/capture_one_pair.sh 4 --distance 1.2
-scripts/capture_one_pair.sh 9 --yaw 15 --pitch -10
-scripts/capture_one_pair.sh 10 --distance 0.8 --yaw -15 --pitch 10
+scripts/capture_calibration_pairs.sh --pair 4 --distance 1.2
+scripts/capture_calibration_pairs.sh --pair 9 --yaw 15 --pitch -10
+scripts/capture_calibration_pairs.sh --pair 10 --distance 0.8 --yaw -15 --pitch 10
 ```
 
 The overrides change the displayed pose only; the pair number still selects
@@ -197,8 +197,8 @@ How to hold the sheet:
 
 This uses a pinhole model with zero distortion, matching the `CameraInfo` the
 node publishes. It resizes each capture to the launch resolution first, so the
-result describes the images the node actually processes. Unlike the old script,
-it keeps both `K1` and `K2` and the solved relative rotation; it does not assume
+result describes the images the node actually processes. It keeps both `K1`
+and `K2` and the solved relative rotation; it does not assume
 the two eyes share one principal point or that they are already row-aligned.
 
 From the repository root, run `scripts/calibrate_stereo.py` with the host venv:
@@ -223,9 +223,8 @@ number.
 
 ## 5. Record the values
 
-Put the printed numbers in `vision_detectors.yaml`, then source
-`full_system_eval.conf` as usual. The config reads them from the YAML; there is
-no second camera-geometry block to edit:
+Put the printed numbers in `vision_detectors.yaml`; `stereo_vision.launch.py`
+reads them from the YAML, so there is no second camera-geometry block to edit:
 
 ```yaml
 camera:
@@ -246,13 +245,12 @@ camera:
   depth_max_m: 2.0
 ```
 
-For a one-off override, export `CAMERA_LEFT_FX=...`, `CAMERA_RIGHT_CX=...`, etc.
-before sourcing `full_system_eval.conf`; exported values still win over the
-YAML.
+For a one-off override, pass the matching launch argument (for example
+`left_fx:=... right_cx:=...`) or export `CAMERA_LEFT_FX=...`,
+`CAMERA_RIGHT_CX=...`, etc.; explicit values still win over the YAML.
 
 To use the preserved `K2` and `R`, point the launch at the JSON written in step
-4. Set `STEREO_CALIBRATION_FILE` before sourcing `full_system_eval.conf`, or pass
-the argument directly:
+4 with `calibration_file:=`, or export `STEREO_CALIBRATION_FILE`:
 
 ```bash
 ros2 launch dog_toy_finder_vision stereo_vision.launch.py \
@@ -262,7 +260,7 @@ ros2 launch dog_toy_finder_vision stereo_vision.launch.py \
 When this file is present, `stereo_camera_node` publishes each eye's solved
 `K/D/R/P`, and `image_proc` rectifies with the real relative rotation. Without
 it, the node uses the two eyes' rectified intrinsics above with identity
-rectification; it no longer forces one shared `K`.
+rectification.
 
 `depth_min_m` and `depth_max_m` are not solved by the checkerboard. Choose them
 from the useful range of your rig: `depth_min_m` should be above the distance
@@ -272,8 +270,8 @@ disparity approaches the noise floor.
 The depth service also uses these bounds, so the same YAML applies to both
 pipelines.
 
-If you launch `stereo_vision.launch.py` directly instead of through
-`launch_all.sh`, pass the geometry explicitly:
+`stereo_vision.launch.py` already reads the YAML geometry. To override it for a
+single run, pass the geometry explicitly:
 
 ```bash
 ros2 launch dog_toy_finder_vision stereo_vision.launch.py \
@@ -305,7 +303,7 @@ a tape measure (no motion stack or Pico needed):
 1. Put the toy at a known distance, for example 1.00 m from the camera baseline,
    and near the optical axis.
 2. Save a scene of shots with the interactive `vision_capture` procedure in the
-   [vision comparison guide](vision_comparison_guide.md#capture-a-vision-dataset-step-by-step).
+   [vision comparison guide](../comparisons/vision_comparison_guide.md#capture-a-vision-dataset-step-by-step).
 3. Replay them with `vision_eval` and compare the reported depth with the tape
    measure. A systematic ratio means `baseline_m` or `fx` is still wrong; a
    constant angular offset means `cx` is wrong.

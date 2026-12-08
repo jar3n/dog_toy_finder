@@ -45,9 +45,9 @@ RUN pip3 install --no-cache-dir \
     requests
 
 # The open_vocab pipeline sends rectified JPEGs to a host-side detector service
-# (scripts/start_yolo_service.sh) running YOLO-World, YOLOE-26, or Grounding
-# DINO. torch, ultralytics, transformers, and the weights stay on the computer,
-# so this image only needs Pillow to convert ROS Image messages to JPEG
+# (scripts/start_host_vision_services.sh) running YOLO-World, YOLOE-26, or
+# Grounding DINO. torch, ultralytics, transformers, and the weights stay on the
+# computer, so this image only needs Pillow to convert ROS Image messages to JPEG
 # (installed as python3-pil above).
 
 # The entrypoint starts D-Bus/Avahi as root, then drops to the host user for

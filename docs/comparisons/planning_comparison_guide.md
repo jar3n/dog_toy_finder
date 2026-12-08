@@ -1,20 +1,22 @@
 # Planning model comparison guide
 
+> **Not tested:** This planning comparison workflow was never run or validated.
+> Treat it as a proposed plan, not a verified procedure; commands, parameters,
+> and scoring steps may need correction.
+
 This guide covers live comparison of planning models through ROSA. The same
 prompt is sent to every model, and one row per model is appended to the shared
 planning CSV. ROSA exposes only `forward`, `reverse`, `turn_left`, `turn_right`,
-`check_for_toy`, and `find_farthest_frontier`; ground-truth actions should use
+`check_for_toy`, `scan`, and `find_open_space`; ground-truth actions should use
 those names. `check_for_toy` is information only: it asks vision once from the
 current heading and reports the toy's distance and bearing relative to the robot
 without moving. The model should approach with `turn_left`/`turn_right` and
 `forward`, then check again to refresh the relative position. There is no
 separate approach tool and no path planner in ROSA. If no toy is visible, the
-model should turn in place and check again; if it still sees nothing, it should
-call `find_farthest_frontier()` to record the farthest fixed `/map` boundary
-target, drive to it, and then check again. The frontier target is recorded from
-one `/map` snapshot and stays fixed through later map changes until the robot
-reaches it; the chosen coordinate is published on `/frontier_target` for the
-live map viewer.
+model can call `scan()` to check every heading; if it still sees nothing, it
+should call `find_open_space()` to choose a nearby large, depth-observed,
+mostly-free area from `/map` and `/map_sources`, drive there, and then check
+again.
 Vision-pipeline comparison is separate; see the
 [vision comparison guide](vision_comparison_guide.md).
 
@@ -233,8 +235,8 @@ ros2 run dog_toy_finder_data llm_trials analyze \
     --confidence 0.99 --pair-field run_id,scene --json
 ```
 
-Set `LLM_TRIAL_CONFIDENCE` in `scripts/full_system_eval.conf` for the confidence
-level used in evaluation runs. Pairs with fewer than two observations get no
+Set the `LLM_TRIAL_CONFIDENCE` environment variable for the confidence level
+used in evaluation runs. Pairs with fewer than two observations get no
 p-value; rows with different `prompt` values are never compared.
 
 ## Collecting with a template instead

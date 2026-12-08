@@ -42,6 +42,12 @@ data/
           <run_id>/<capture_id>/.../<object_id>_right.jpg
       vision_eval_plots/
       vision_eval_analysis.json
+      labels/
+        <run_key>.csv                     # manual overlay review, one per model
+        summary.csv
+        summary_by_target.csv
+    weights.json                          # optional weighted-ranking weights
+    ranking.csv                           # weighted significant-only ranking
   planning/
     <run_id>/
       planning_trials.csv
@@ -83,6 +89,19 @@ data/
   `vision_eval_overlays/` holds one annotated JPEG per scored object and eye,
   keyed by run and shot path, so a model's reported detection can be checked
   against the saved capture; `--no-overlays` skips this tree.
+- `vision_eval_*/labels/` holds the per-model overlay-review CSVs written by
+  `scripts/review_vision_overlays.py`, plus `summary.csv` and
+  `summary_by_target.csv`. The labels stay with the eval run they describe.
+  `scripts/plot_vision_eval.py` reads them for manual localisation accuracy and
+  for the standalone accuracy chart (`--mode accuracy`).
+- `vision/weights.json` is the optional weights file for the weighted ranking
+  (`scripts/plot_vision_eval.py --mode rank`). The script reads the newest
+  `vision_eval_*` folder, reads labels from that folder's `labels/`, writes
+  `ranking.csv` unless `--rank-out` overrides it, and can also write JSON with
+  `--rank-json`. `--mode eval` and `--mode all` run the same significant-only
+  ranking when pandas and scipy are installed and write `weighted_ranking.csv`,
+  `weighted_ranking.json`, and `weighted_ranking.png` into
+  `vision_eval_plots/`.
 - `planning/` is written by `rosa_agent --compare --output-csv` (and the
   interactive session when `--output-csv` is set), one row per prompt and model.
 - `*_scored.csv` is created by `ros2 run dog_toy_finder_data llm_trials score`
@@ -92,6 +111,7 @@ The `vision/` and `planning/` directories are tracked so the layout exists
 after a clone; generated contents are ignored by git. Use a new `run_id` for
 each experiment so a later run cannot append to an earlier one.
 
-See the [vision comparison guide](../docs/setup/vision_comparison_guide.md)
-and [planning comparison guide](../docs/setup/planning_comparison_guide.md)
-for the full workflows.
+See the [vision comparison guide](../docs/comparisons/vision_comparison_guide.md)
+for the full workflow. The
+[planning comparison guide](../docs/comparisons/planning_comparison_guide.md)
+describes a proposed workflow that was not tested.

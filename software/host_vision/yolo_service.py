@@ -14,9 +14,9 @@ ROS client chooses the backend with ``POST /configure``: ``yolo_world``,
 ``yoloe_26``, or ``grounding_dino``. ``DETECTOR_MODEL`` / ``--detector`` are
 optional overrides for running the HTTP service directly.
 
-Usage (see scripts/start_yolo_service.sh for venv/weight setup)::
+Usage (see scripts/start_host_vision_services.sh for venv/weight setup)::
 
-    ./scripts/start_yolo_service.sh
+    ./scripts/start_host_vision_services.sh
 
 Endpoints::
 

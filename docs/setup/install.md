@@ -1,8 +1,7 @@
 # Install and bring-up guide
 
 End-to-end setup for the Dog Toy Finder: toolchains, Docker image, firmware
-builds, flashing, and first run. For the full test/evaluation flow see
-[full_system_test.md](full_system_test.md).
+builds, flashing, and first run.
 
 ## 1. Host prerequisites
 
@@ -34,19 +33,18 @@ dependencies, the ROSA Python packages, and Pillow for JPEG conversion. The
 `1000:1000`), so files it writes to the mounted repository are owned by the
 host user; export those variables first if your account uses different IDs.
 The `triangulation` pipeline runs detection on the computer, not in the container:
-run `./scripts/start_yolo_service.sh` once to create a host venv with CPU torch,
-ultralytics, and transformers and download the supported weights to
-`software/host_vision/models/`. The service runs in the background and starts
-with no model selected; the vision client sends `open_vocab.detector` from the
-vision YAML with `POST /configure` (`yolo_world`, `yoloe_26`, or
-`grounding_dino`). The container reaches the service at `YOLO_SERVICE_URL`
-(default `http://localhost:5006`). The `stereo-net` pipeline also runs dense
-stereo on the host: `./scripts/start_stereo_service.sh` serves depth at
-`STEREO_SERVICE_URL` (default `http://localhost:5007`), with the backend sent
-from `stereo-net.model` (`lite_any_stereo`, `fast_foundation_stereo`, or
-`rt_igevpp`). No model variable is needed at startup; stop both services with
-`./scripts/stop_host_vision_services.sh`. No vision Ollama server or model pull
-is needed (ROSA planning uses Ollama separately).
+run `./scripts/start_host_vision_services.sh` once to create a host venv with CPU
+torch, ultralytics, and transformers and download the supported detector and
+dense-stereo weights to `software/host_vision/models/`. Both services run in the
+background and start with no model selected; the vision client sends
+`open_vocab.detector` and `stereo-net.model` from the vision YAML with
+`POST /configure` (`yolo_world`, `yoloe_26`, or `grounding_dino`;
+`lite_any_stereo`, `fast_foundation_stereo`, or `rt_igevpp`). The container
+reaches the detector at `YOLO_SERVICE_URL` (default
+`http://localhost:5006`) and the depth service at `STEREO_SERVICE_URL`
+(default `http://localhost:5007`). No model variable is needed at startup; stop
+both services with `./scripts/stop_host_vision_services.sh`. No vision Ollama
+server or model pull is needed (ROSA planning uses Ollama separately).
 
 ## 3. Build the micro-ROS library (Pico)
 
@@ -105,8 +103,8 @@ pio run -e esp32cam_right -t upload
 Note the printed IPs / mDNS names (`esp32cam-left.local`, `esp32cam-right.local`).
 Before collecting evaluation data, measure the intrinsics and stereo baseline
 with [camera_calibration.md](camera_calibration.md) and record the printed
-rectified values in `vision_detectors.yaml`; `scripts/full_system_eval.conf`
-reads them from there. The calibration script also writes a JSON file with both
+rectified values in `vision_detectors.yaml`; `stereo_vision.launch.py` reads
+them from there. The calibration script also writes a JSON file with both
 eyes' `K` matrices and the solved rotation; pass it as
 `STEREO_CALIBRATION_FILE` (or `calibration_file:=` on a direct launch) so
 `image_proc` rectifies with the real per-eye geometry instead of using the
@@ -114,29 +112,69 @@ identity-rectification fallback from the separate YAML intrinsics.
 
 ## 7. Start the ROS 2 stack
 
+Run each component in its own terminal.
+
 On the host:
 
 ```bash
 cd docker
-docker compose up -d micro_ros_agent
-docker compose run --rm ros2
+docker compose up -d micro_ros_agent ros2
 ```
+When you open a new terminal window, run the following commands:
 
-Inside the container:
+(Only run colcon build in the first terminal)
 
 ```bash
-cd /workspace/software/ros2_ws
+docker exec -it -u dockeruser ros2 bash
+cd software/ros2_ws/
 colcon build --symlink-install
 source install/setup.bash
-
-# one command for everything:
-/workspace/scripts/launch_all.sh
-# same, plus a keyboard manual-drive window (W/A/S/D):
-/workspace/scripts/launch_all.sh --manual
-# stop everything: Ctrl+C in the launch_all.sh terminal
 ```
 
-Or run components individually (see [full_system_test.md](full_system_test.md)).
+The vision models run on the host machine not in the docker. The data from them is served over HTTP to the docker image using the services in the host vision directory. Run the following command before starting the vision node on the host.
+
+```bash
+cd scripts/
+./start_host_vision_services.sh
+```
+
+(the following commands are all run in the ros2 docker container)
+
+Open a terminal and run the bring up to load odometry and system health tracking:
+
+```bash
+ros2 launch dog_toy_finder_bringup robot.launch.py
+```
+
+Open a terminal and launch the stereo vision to capture and process stereo pairs:
+
+```bash
+ros2 launch dog_toy_finder_vision stereo_vision.launch.py
+```
+
+Open a terminal and launch the mapping to enable robot state tracking:
+
+```bash
+ros2 launch dog_toy_finder_mapping mapping.launch.py
+```
+
+Open a terminal and run the map webserver to visualize the occupancy map:
+
+(the map is persistent so to clear the map on reruns append ```reset_map:=true``` to the following command)
+
+```bash
+ros2 run dog_toy_finder_mapping map_webserver
+```
+
+Open a terminal and run the ROSA agent to command the robot with natural language. The model uses Ollama to run it so make sure that is installed along with the model you want to use:
+
+(default model is qwen3.5:4b)
+
+```bash
+cd software/
+python3 -m rosa_agent
+```
+
 
 ## 8. First-run checks
 

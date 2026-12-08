@@ -1,6 +1,6 @@
-# Settings for the rectified stereo vision stack. The path to this file is set
-# in scripts/full_system_eval.conf as VISION_DETECTOR_CONFIG and forwarded to
-# the capture/eval tools and stereo_vision.launch.py.
+# Settings for the rectified stereo vision stack. Pass this file to
+# stereo_vision.launch.py with config_path:= (or set VISION_DETECTOR_CONFIG);
+# the capture/eval tools read the same path.
 #
 # Both pipelines take the operator's text target plus the rectified left/right
 # JPEGs and return the object's location. An explicit `pipeline:=` launch arg or
@@ -62,11 +62,12 @@ camera:
   right_rectified_topic: /stereo/right/image_rect_color
 
 # open_vocab: an open-vocabulary detector runs on the computer as an HTTP
-# service (scripts/start_yolo_service.sh); this container only sends JPEGs and
-# matches the returned detections. One detector runs at a time: yolo_world,
-# yoloe_26, or grounding_dino. The host service starts without a model; the ROS
-# client sends this `detector` choice to POST /configure when it starts. Change
-# it here to switch backends; the host start script prepares all three.
+# service started by scripts/start_host_vision_services.sh; this container only
+# sends JPEGs and matches the returned detections. One detector runs at a time:
+# yolo_world, yoloe_26, or grounding_dino. The host service starts without a
+# model; the ROS client sends this `detector` choice to POST /configure when it
+# starts. Change it here to switch backends; the host start script prepares all
+# three.
 open_vocab:
   # Host detector backend selected by POST /configure. Known weights stems are
   # also accepted, e.g. yolov8s-world, yoloe-26s-seg, grounding-dino-tiny.
@@ -100,7 +101,8 @@ open_vocab:
   max_vertical_delta_px: 20
 
 # stereo-net: the detector above runs on the left image only; a host dense-stereo
-# service (scripts/start_stereo_service.sh) reads depth from a disparity map.
+# service started by scripts/start_host_vision_services.sh reads depth from a
+# disparity map.
 # One depth model runs at a time. The host service starts without a model; the
 # ROS client sends this `model` choice to POST /configure when it runs the
 # stereo-net pipeline. The host start script prepares all three repositories and
